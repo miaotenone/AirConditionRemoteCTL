@@ -509,7 +509,7 @@ static void page_fw(int16_t x) {
     char date[11] = "----/--/--";
     for (unsigned month = 0; month < 12; ++month) {
         if (strncmp(__DATE__, months + 3 * month, 3) == 0) {
-            snprintf(date, sizeof(date), "%.4s-%02u-%c%c", __DATE__ + 7, month + 1,
+            snprintf(date, sizeof(date), "%.4s-%02u-%c%c", &__DATE__[7], month + 1,
                      __DATE__[4] == ' ' ? '0' : __DATE__[4], __DATE__[5]);
             break;
         }

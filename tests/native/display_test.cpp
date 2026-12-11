@@ -418,7 +418,7 @@ static void navigation_tests() {
                     "firmware identifies its release, interface, revision and build time");
             const bool dated =
                 std::any_of(u8g2.text.begin(), u8g2.text.end(), [](const TextDraw& t) {
-                    return t.text.size() == 10 && t.text.compare(0, 4, __DATE__ + 7) == 0 &&
+                    return t.text.size() == 10 && t.text.compare(0, 4, &__DATE__[7]) == 0 &&
                            t.text[4] == '-' && t.text[7] == '-';
                 });
             require(dated || (has_text("----/--/--") && __DATE__[0] == '?'),

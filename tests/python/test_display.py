@@ -30,8 +30,6 @@ class DisplayTests(unittest.TestCase):
                     str(executable),
                 ],
                 check=True,
-                capture_output=True,
-                text=True,
             )
             result = subprocess.run([str(executable)], capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
