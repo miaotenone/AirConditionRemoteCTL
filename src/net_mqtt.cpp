@@ -1,0 +1,505 @@
+#include "net_mqtt.h"
+#include <WiFi.h>
+#include <esp_wifi.h>
+#include <PubSubClient.h>
+#include <ArduinoJson.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+#include <time.h>
+#include <string.h>
+
+#include "network_policy.h"
+#include "serial_console.h"
+#include "web_config.h"
+#include "wifi_scan.h"
+#if OTA_ENABLED
+#include <ArduinoOTA.h>
+#endif
+
+namespace {
+WiFiClient s_wifiClient;
+PubSubClient s_mqtt(s_wifiClient);
+AppConfig s_cfg; // copied before task creation; thereafter worker-owned
+String s_topicCmd, s_topicState, s_topicStatus, s_topicEnv, s_topicHb, s_topicEvent;
+AcCommandHandler s_handler = nullptr; // main-only
+TaskHandle_t s_worker = nullptr;
+portMUX_TYPE s_lock = portMUX_INITIALIZER_UNLOCKED;
+struct Lock {
+    Lock() {
+        portENTER_CRITICAL(&s_lock);
+    }
+    ~Lock() {
+        portEXIT_CRITICAL(&s_lock);
+    }
+};
+NetworkMailbox s_mailbox;
+NetworkSnapshot s_snapshot;
+NetworkSettings s_committed;
+bool s_configPending = false, s_timeSynced = false;
+HeartbeatSnapshot s_heartbeat = {false, 0};
+bool s_portalRequested = false, s_portalOpen = false;
+bool s_reconnect = false, s_factoryReset = false, s_resetSession = false;
+uint32_t s_sessionGeneration = 1; // worker-only; attached to the MQTT session
+bool s_ntpStarted = false;
+bool s_onlinePending = false;      // worker-only, retried until the broker accepts it
+int s_mqttLastError = 0;           // worker-only, preserved across successful reconnects
+bool s_sessionEstablished = false; // cleared before intentional teardown
+
+void build_topics() {
+    s_topicCmd = s_cfg.topic_prefix + "/cmd";
+    s_topicState = s_cfg.topic_prefix + "/state";
+    s_topicStatus = s_cfg.topic_prefix + "/status";
+    s_topicEnv = s_cfg.topic_prefix + "/env";
+    s_topicHb = s_cfg.topic_prefix + "/hb";
+    s_topicEvent = s_cfg.topic_prefix + "/event";
+}
+
+void mqtt_callback(char* topic, byte* payload, unsigned length) {
+    Lock lock;
+    if (s_sessionGeneration != s_mailbox.generation()) return;
+    if (strcmp(topic, s_topicHb.c_str()) == 0) {
+        s_heartbeat = {true, millis()};
+    } else if (strcmp(topic, s_topicCmd.c_str()) == 0) {
+        s_mailbox.command(reinterpret_cast<const char*>(payload), length, s_sessionGeneration);
+    }
+}
+
+bool mqtt_connect() {
+    {
+        Lock lock;
+        s_sessionGeneration = s_mailbox.generation();
+    }
+    // Retry only dials a closed session. PubSubClient 2.8 can leave state()
+    // unchanged on a short CONNACK, so discard the previous attempt's code.
+    if (s_mqtt.state() != MQTT_DISCONNECTED) s_mqtt.disconnect();
+    String id = s_cfg.device_name + "-" + String(uint32_t(ESP.getEfuseMac() & 0xFFFFFF), HEX);
+    bool ok;
+    if (s_cfg.mqtt_user.length()) {
+        ok = s_mqtt.connect(id.c_str(), s_cfg.mqtt_user.c_str(), s_cfg.mqtt_pass.c_str(),
+                            s_topicStatus.c_str(), 1, true, "{\"online\":false}");
+    } else {
+        ok = s_mqtt.connect(id.c_str(), s_topicStatus.c_str(), 1, true, "{\"online\":false}");
+    }
+    int rc = s_mqtt.state();
+    s_sessionEstablished = ok;
+    if (ok) {
+        s_mqtt.subscribe(s_topicCmd.c_str());
+        s_mqtt.subscribe(s_topicHb.c_str());
+        s_onlinePending = true;
+    } else {
+        if (rc == MQTT_DISCONNECTED) rc = MQTT_CONNECT_FAILED;
+        s_mqttLastError = rc;
+    }
+    Serial.printf("[mqtt] %s rc=%d\n", ok ? "connected" : "connection failed", rc);
+    return ok;
+}
+
+void mqtt_disconnect() {
+    s_sessionEstablished = false;
+    // MQTT DISCONNECT suppresses the broker's will. Use it only after the old
+    // topic has accepted offline; otherwise close TCP without DISCONNECT so
+    // the session's retained offline LWT remains the fallback.
+    if (s_mqtt.connected() && s_mqtt.publish(s_topicStatus.c_str(), "{\"online\":false}", true)) {
+        s_mqtt.disconnect();
+    } else {
+        s_wifiClient.stop();
+    }
+    s_onlinePending = false;
+}
+
+void committed_config() {
+    NetworkSettings settings;
+    char error[48];
+    if (!config_network_settings(s_cfg, settings, error)) return;
+    mqtt_disconnect();
+    build_topics();
+    s_mqtt.setServer(s_cfg.mqtt_host.c_str(), s_cfg.mqtt_port);
+    WiFi.setHostname(s_cfg.device_name.c_str());
+    Lock lock;
+    if (settings.mqtt_port != s_committed.mqtt_port ||
+        strcmp(settings.mqtt_host, s_committed.mqtt_host) != 0 ||
+        strcmp(settings.mqtt_user, s_committed.mqtt_user) != 0 ||
+        strcmp(settings.mqtt_pass, s_committed.mqtt_pass) != 0) {
+        s_mqttLastError = 0;
+    }
+    // Main may take the new config while the worker is still dialing the broker.
+    s_snapshot.mqtt_connected = false;
+    s_snapshot.mqtt_last_error = s_mqttLastError;
+    s_committed = settings;
+    s_configPending = true;
+    s_mailbox.invalidate();
+    s_heartbeat = {false, 0};
+}
+
+void publish_pending(bool reconnect) {
+    NetworkPayload payload;
+    bool ready;
+    {
+        Lock lock;
+        ready = s_mailbox.take_state(payload, reconnect);
+    }
+    if (ready) {
+        StaticJsonDocument<256> doc;
+        char json[256];
+        bool valid = !deserializeJson(doc, payload.json);
+        doc["online"] = WiFi.status() == WL_CONNECTED && s_mqtt.connected();
+        valid = valid && !doc.overflowed() && measureJson(doc) < sizeof(json);
+        size_t length = valid ? serializeJson(doc, json, sizeof(json)) : 0;
+        bool sent = valid && s_mqtt.publish(s_topicState.c_str(),
+                                            reinterpret_cast<const uint8_t*>(json), length, true);
+        Lock lock;
+        s_mailbox.state_result(payload, sent);
+    }
+    {
+        Lock lock;
+        ready = s_mailbox.take_environment(payload, reconnect);
+    }
+    if (ready) {
+        bool sent =
+            s_mqtt.publish(s_topicEnv.c_str(), reinterpret_cast<const uint8_t*>(payload.json),
+                           strlen(payload.json), true);
+        Lock lock;
+        s_mailbox.environment_result(payload, sent);
+    }
+    {
+        Lock lock;
+        ready = s_mailbox.take_event(payload);
+    }
+    if (ready && time(nullptr) > 1600000000) {
+        // A mode transition may have invalidated the copy since it was taken.
+        {
+            Lock lock;
+            ready = !s_mailbox.local() && payload.generation == s_mailbox.generation();
+        }
+        if (ready) {
+            StaticJsonDocument<256> doc;
+            char json[256];
+            bool valid = !deserializeJson(doc, payload.json);
+            doc["ts"] = static_cast<long>(time(nullptr));
+            valid = valid && !doc.overflowed() && measureJson(doc) < sizeof(json);
+            size_t length = valid ? serializeJson(doc, json, sizeof(json)) : 0;
+            bool sent =
+                valid && s_mqtt.publish(s_topicEvent.c_str(),
+                                        reinterpret_cast<const uint8_t*>(json), length, false);
+            Lock lock;
+            s_mailbox.event_result(payload, sent);
+        }
+    }
+}
+
+void observe_mqtt_session(bool wifi, bool mqtt) {
+    if (!s_sessionEstablished || (wifi && mqtt)) return;
+    s_sessionEstablished = false;
+    const int rc = s_mqtt.state();
+    if (wifi && (rc == MQTT_CONNECTION_LOST || rc == MQTT_CONNECTION_TIMEOUT)) s_mqttLastError = rc;
+}
+
+void update_station_snapshot(NetworkSnapshot& snapshot, bool wifi, uint32_t now,
+                             uint32_t& last_ap_read, bool refresh_ap) {
+    if (wifi) {
+        const IPAddress ip = WiFi.localIP();
+        snprintf(snapshot.sta_ip, sizeof(snapshot.sta_ip), "%u.%u.%u.%u", ip[0], ip[1], ip[2],
+                 ip[3]);
+        if (refresh_ap || !snapshot.wifi_connected || uint32_t(now - last_ap_read) >= 1000) {
+            last_ap_read = now;
+            wifi_ap_record_t ap;
+            if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
+                memcpy(snapshot.connected_ssid, ap.ssid, sizeof(snapshot.connected_ssid) - 1);
+                snapshot.connected_ssid[sizeof(snapshot.connected_ssid) - 1] = '\0';
+                snapshot.rssi_dbm = ap.rssi;
+            } else {
+                snapshot.connected_ssid[0] = '\0';
+                snapshot.rssi_dbm = 0;
+            }
+        }
+    } else {
+        snapshot.sta_ip[0] = snapshot.connected_ssid[0] = '\0';
+        snapshot.rssi_dbm = 0;
+    }
+    snapshot.wifi_connected = wifi;
+}
+
+void publish_snapshot(NetworkSnapshot& snapshot, bool mqtt, const char* worker_notice,
+                      uint32_t& last_ap_read, bool before_dial) {
+    const uint32_t now = millis();
+    const bool wifi = WiFi.status() == WL_CONNECTED;
+    observe_mqtt_session(wifi, mqtt);
+    update_station_snapshot(snapshot, wifi, now, last_ap_read, before_dial);
+    snapshot.mqtt_connected = wifi && mqtt;
+    snapshot.mqtt_last_error = s_mqttLastError;
+    snapshot.portal_active = web_config_active();
+    snapshot.portal_persistent = web_config_persistent();
+    snapshot.portal_seconds = web_config_seconds();
+    const char* notice = worker_notice[0] ? worker_notice : web_config_notice();
+    snprintf(snapshot.notice, sizeof(snapshot.notice), "%s", notice);
+    Lock lock;
+    snapshot.service_alive =
+        s_heartbeat.seen && uint32_t(now - s_heartbeat.last_received_ms) < SERVICE_HB_TIMEOUT_MS;
+    snapshot.portal_starting = s_portalRequested && s_portalOpen;
+    s_snapshot = snapshot;
+    if (!before_dial) s_timeSynced = time(nullptr) > 1600000000;
+}
+
+void worker(void*) {
+    WiFi.persistent(false);
+    WiFi.setAutoReconnect(true);
+    WiFi.setHostname(s_cfg.device_name.c_str());
+    s_mqtt.setServer(s_cfg.mqtt_host.c_str(), s_cfg.mqtt_port);
+    s_mqtt.setBufferSize(512);
+    s_mqtt.setSocketTimeout(2);
+    s_mqtt.setCallback(mqtt_callback);
+    build_topics();
+    web_config_begin(s_cfg);
+    if (s_cfg.wifi_ssid.isEmpty()) web_config_open(false);
+    NetworkRetry retry;
+    NetworkSnapshot snapshot;
+    uint32_t last_ap_read = 0;
+    bool was_connected = false;
+    char worker_notice[48] = "";
+#if OTA_ENABLED
+    bool ota_started = false;
+#endif
+    for (;;) {
+        bool portal_request, portal_open, reconnect, reset, reset_session, local;
+        {
+            Lock lock;
+            portal_request = s_portalRequested;
+            portal_open = s_portalOpen;
+            reconnect = s_reconnect;
+            reset = s_factoryReset;
+            reset_session = s_resetSession;
+            local = s_mailbox.local();
+            s_portalRequested = s_reconnect = s_factoryReset = s_resetSession = false;
+        }
+        if (reset) {
+            web_config_close();
+            mqtt_disconnect();
+            bool cleared = web_config_reset();
+            snprintf(worker_notice, sizeof(worker_notice), "%s",
+                     cleared ? "Factory reset; restarting" : "Factory reset failed");
+            {
+                Lock lock;
+                s_mailbox.invalidate();
+                s_heartbeat = {false, 0};
+                s_snapshot = NetworkSnapshot();
+                snprintf(s_snapshot.notice, sizeof(s_snapshot.notice), "%s",
+                         cleared ? "Factory reset; restarting" : "Factory reset failed");
+            }
+            if (cleared) {
+                vTaskDelay(pdMS_TO_TICKS(100));
+                ESP.restart(); // explicit confirmed reset only; never recovery
+            }
+        }
+        if (portal_request) {
+            worker_notice[0] = '\0';
+            if (portal_open)
+                web_config_open();
+            else
+                web_config_close();
+            retry.reset();
+        }
+        if (reconnect || reset_session) {
+            worker_notice[0] = '\0';
+            mqtt_disconnect();
+            was_connected = false;
+            retry.reset();
+            Lock lock;
+            s_heartbeat = {false, 0};
+        }
+        bool changed = serial_console_poll(s_cfg);
+        web_config_loop();
+        if (web_config_take_commit()) changed = true;
+        if (changed) {
+#if OTA_ENABLED
+            if (ota_started) ArduinoOTA.end();
+            ota_started = false;
+#endif
+            committed_config();
+            was_connected = false;
+            retry.reset();
+        }
+
+        uint32_t now = millis();
+        const bool mqtt = s_mqtt.connected();
+        bool wifi = WiFi.status() == WL_CONNECTED;
+        bool portal = web_config_active();
+        observe_mqtt_session(wifi, mqtt); // A successful retry would erase the loss code.
+        auto action = retry.step(now, wifi, mqtt, s_cfg.wifi_ssid.length(),
+                                 s_cfg.mqtt_host.length(), local, portal);
+        if (action.wifi && !web_config_wifi_pending() && !wifi_scan_active()) {
+            // disconnect(false) leaves an active setup AP running. Never force
+            // STA-only mode while a portal visit is in progress.
+            WiFi.mode(portal ? WIFI_AP_STA : WIFI_STA);
+            WiFi.disconnect(false, false);
+            WiFi.begin(s_cfg.wifi_ssid.c_str(), s_cfg.wifi_pass.c_str());
+        }
+        if (wifi) {
+#if OTA_ENABLED
+            if (!ota_started) {
+                ArduinoOTA.setHostname(s_cfg.device_name.c_str());
+                ArduinoOTA.begin();
+                ota_started = true;
+            }
+            ArduinoOTA.handle();
+#endif
+            if (!s_ntpStarted) {
+                configTime(NTP_TZ_OFFSET_S, 0, NTP_SERVER1, NTP_SERVER2);
+                s_ntpStarted = true;
+            }
+            if (action.mqtt && !web_config_wifi_pending()) {
+                publish_snapshot(snapshot, false, worker_notice, last_ap_read, true);
+                mqtt_connect();
+            }
+            s_mqtt.loop();
+        } else if (s_mqtt.connected()) {
+            mqtt_disconnect();
+        }
+        bool connected = wifi && s_mqtt.connected();
+        if (connected) {
+            if (s_onlinePending)
+                s_onlinePending = !s_mqtt.publish(s_topicStatus.c_str(), "{\"online\":true}", true);
+            publish_pending(!was_connected);
+        }
+        was_connected = connected;
+
+        publish_snapshot(snapshot, connected, worker_notice, last_ap_read, false);
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+}
+} // namespace
+
+void net_set_command_handler(AcCommandHandler handler) {
+    s_handler = handler;
+}
+
+void net_begin(const AppConfig& cfg) {
+    if (s_worker) return;
+    s_cfg = cfg;
+    char error[48];
+    config_network_settings(cfg, s_committed, error); // Baseline for the first broker comparison.
+    if (xTaskCreatePinnedToCore(worker, "network", 12288, nullptr, 1, &s_worker, 0) != pdPASS) {
+        s_worker = nullptr;
+        Lock lock;
+        s_snapshot = NetworkSnapshot();
+        snprintf(s_snapshot.notice, sizeof(s_snapshot.notice), "Network worker allocation failed");
+    }
+}
+
+void net_loop() {
+    NetworkCommand command;
+    bool available;
+    {
+        Lock lock;
+        available = s_mailbox.take_command(command);
+    }
+    if (available && s_handler) s_handler(command.payload, command.length, command.generation);
+}
+
+bool net_command_current(uint32_t generation) {
+    Lock lock;
+    return !s_mailbox.local() && !s_configPending && generation == s_mailbox.generation();
+}
+
+static NetworkSnapshot current_snapshot_locked() {
+    NetworkSnapshot snapshot = s_snapshot;
+    snapshot.service_alive = s_heartbeat.seen && uint32_t(millis() - s_heartbeat.last_received_ms) <
+                                                     SERVICE_HB_TIMEOUT_MS;
+    return snapshot;
+}
+NetworkSnapshot net_snapshot() {
+    Lock lock;
+    return current_snapshot_locked();
+}
+bool net_connected() {
+    auto snapshot = net_snapshot();
+    return snapshot.wifi_connected && snapshot.mqtt_connected;
+}
+bool net_service_alive() {
+    return net_snapshot().service_alive;
+}
+HeartbeatSnapshot net_heartbeat_snapshot() {
+    Lock lock;
+    return s_heartbeat;
+}
+bool net_time_synced() {
+    Lock lock;
+    return s_timeSynced;
+}
+void net_set_local_control(bool local) {
+    Lock lock;
+    if (s_mailbox.local() != local) {
+        s_mailbox.set_local(local);
+        s_resetSession = true;
+        s_heartbeat = {false, 0};
+    }
+}
+void net_request_portal(bool open) {
+    Lock lock;
+    s_portalRequested = true;
+    s_portalOpen = open;
+    s_snapshot.portal_starting = open;
+}
+void net_request_reconnect() {
+    Lock lock;
+    s_reconnect = true;
+}
+void net_request_factory_reset() {
+    Lock lock;
+    s_factoryReset = true;
+    s_mailbox.invalidate();
+}
+bool net_take_config(AppConfig& cfg, NetworkSnapshot& snapshot) {
+    NetworkSettings settings;
+    {
+        Lock lock;
+        if (!s_configPending) return false;
+        settings = s_committed;
+        snapshot = current_snapshot_locked();
+        s_configPending = false;
+    }
+    config_apply_network_settings(cfg, settings);
+    return true;
+}
+
+void net_publish_state(const AppConfig& cfg, const AcState& state, bool online) {
+    StaticJsonDocument<256> doc;
+    doc["online"] = online;
+    doc["power"] = state.power;
+    doc["mode"] = state.mode;
+    doc["temp"] = state.temp;
+    doc["fan"] = state.fan;
+    doc["brand"] = cfg.brand;
+    char json[256];
+    if (doc.overflowed() || measureJson(doc) >= sizeof(json)) return;
+    serializeJson(doc, json, sizeof(json));
+    Lock lock;
+    s_mailbox.state(json);
+}
+void net_publish_env(const AppConfig& cfg, int temp_c, int humidity, bool ok) {
+    (void)cfg;
+    StaticJsonDocument<128> doc;
+    doc["temp"] = temp_c;
+    doc["humidity"] = humidity;
+    doc["ok"] = ok;
+    char json[256];
+    if (doc.overflowed() || measureJson(doc) >= sizeof(json)) return;
+    serializeJson(doc, json, sizeof(json));
+    Lock lock;
+    s_mailbox.environment(json);
+}
+bool net_publish_event(const AppConfig& cfg, const char* type, const AcState& prev) {
+    (void)cfg;
+    if (!net_time_synced() || !type) return false;
+    StaticJsonDocument<256> doc;
+    doc["type"] = type;
+    JsonObject p = doc.createNestedObject("prev");
+    p["power"] = prev.power;
+    p["mode"] = prev.mode;
+    p["temp"] = prev.temp;
+    p["fan"] = prev.fan;
+    char json[256];
+    if (doc.overflowed() || measureJson(doc) >= sizeof(json)) return false;
+    serializeJson(doc, json, sizeof(json));
+    Lock lock;
+    return s_mailbox.event(json);
+}

@@ -1,0 +1,26 @@
+ref/
+
+# PlatformIO
+.pio/
+.pioenvs/
+.piolibdeps/
+
+# Native test artifacts
+build/
+
+# SDD execution ledger / briefs (scratch, not source)
+.superpowers/
+
+# Python bytecode from scripts/ (which share the _port helper)
+__pycache__/
+*.pyc
+.venv/
+.ruff_cache/
+
+# Editor
+.vscode/
+*.code-workspace
+
+# OS
+Thumbs.db
+Desktop.ini
