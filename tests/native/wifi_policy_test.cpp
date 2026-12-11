@@ -96,13 +96,8 @@ int main() {
     // Without the bump, the portal would already be past its deadline here.
     expect("countdown after a client attaches", portal_seconds_left(180000, 179000, 180) == 179);
     // millis() wraps every ~49 days; the unsigned subtraction must survive it.
-    // `now` is computed with the same arithmetic as the code, so the elapsed
-    // time is exactly 20 s whether unsigned long is 32- or 64-bit wide.
-    {
-        unsigned long start = 0xFFFFFF00UL;
-        unsigned long now = start + 20000UL;
-        expect("countdown survives the millis() wrap", portal_seconds_left(now, start, 180) == 160);
-    }
+    expect("countdown survives the millis() wrap",
+           portal_seconds_left(19744, 0xFFFFFF00UL, 180) == 160);
 
     // --- an attached client must not hold the portal open forever ---
     // The sliding clock above restarts whenever a station is associated, so a
@@ -111,8 +106,10 @@ int main() {
     expect("hard ceiling: still open early", portal_hard_timeout(100000, 0, 600) == false);
     expect("hard ceiling: fires at the cap", portal_hard_timeout(600000, 0, 600) == true);
     expect("hard ceiling: fires past the cap", portal_hard_timeout(900000, 0, 600) == true);
-    expect("hard ceiling: survives the millis() wrap",
-           portal_hard_timeout(0xFFFFFF00UL + 700000UL, 0xFFFFFF00UL, 600) == true);
+    expect("hard ceiling: still open one ms before wrapped deadline",
+           !portal_hard_timeout(599743, 0xFFFFFF00UL, 600));
+    expect("hard ceiling: fires at wrapped deadline",
+           portal_hard_timeout(599744, 0xFFFFFF00UL, 600));
 
     // --- values typed into the portal must not corrupt the config ---
     // atoi()/strtol() accept "" as 0 and let 99999 wrap a uint16_t, so a typo
