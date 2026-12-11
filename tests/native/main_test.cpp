@@ -10,18 +10,24 @@ static void require(bool value, const char* name) {
     }
 }
 static bool ir_ready = false, buttons_ready = false, store_ok = true;
-static bool persisted_local = false, boot_hold = false, worker_local = false;
+static ControlOwnership persisted_owner = ControlOwnership::remote;
+static bool boot_hold = false, worker_local = false;
 static bool mode_open_ok = true;
 static bool config_pending = false;
 static const char* configured_broker = "broker.example";
 static bool pop_config_race = false;
 static uint32_t command_generation = 1;
 static unsigned ir_count = 0, writes = 0, mode_writes = 0, resets = 0, portal_requests = 0;
+static unsigned display_updates = 0;
 static std::string effects;
 static DisplayInfo shown;
 static UiAction ui_action = UiAction::none;
 static AcState ui_state;
+static bool brand_request_available = true, brand_result_ready = false, brand_saved = false;
+static uint8_t expected_brand, requested_brand, published_brand, frame_brand;
+static uint8_t committed_brand = BRAND_GREE1;
 static NetworkSnapshot network;
+static bool NetworkSnapshot::* drop_after_loop_snapshot = nullptr;
 static AcCommandHandler handler;
 void boot_diag_begin() {}
 void boot_diag_screen(const char*) {}
@@ -49,23 +55,28 @@ bool state_store_save(const AcState&) {
     effects += "save ";
     return store_ok;
 }
-bool state_store_load_local(bool& local) {
+bool state_store_load_ownership(ControlOwnership& owner) {
     if (!mode_open_ok) return false;
-    local = persisted_local;
+    owner = persisted_owner;
     return true;
 }
-bool state_store_save_local(bool local) {
+bool state_store_save_ownership(ControlOwnership owner) {
     ++mode_writes;
     if (!store_ok) return false;
-    persisted_local = local;
+    persisted_owner = owner;
     return true;
 }
 void display_begin() {}
 void display_lines(const char*, const char*, const char*, const char*) {}
 void display_show_info(const DisplayInfo& info) {
+    ++display_updates;
     shown = info;
 }
 void display_tick() {}
+void display_brand_choice(uint8_t& expected, uint8_t& desired) {
+    expected = BRAND_MIDEA1;
+    desired = BRAND_GREE1;
+}
 UiAction display_take_action(AcState& state) {
     state = ui_state;
     auto result = ui_action;
@@ -75,7 +86,6 @@ UiAction display_take_action(AcState& state) {
 void display_request_factory_confirmation() {
     effects += "confirm ";
 }
-void display_request_ap_info() {}
 void buttons_begin() {
     buttons_ready = true;
 }
@@ -83,7 +93,8 @@ void buttons_loop() {}
 void ir_module_begin() {
     ir_ready = true;
 }
-void ir_module_send(const uint8_t*, size_t) {
+void ir_module_send(const uint8_t* frame, size_t) {
+    frame_brand = frame[5];
     ++ir_count;
     effects += "ir ";
 }
@@ -114,6 +125,10 @@ void net_begin(const AppConfig&) {
     require(ir_ready && buttons_ready, "keys and IR ready before any network startup");
 }
 void net_loop() {
+    if (drop_after_loop_snapshot) {
+        network.*drop_after_loop_snapshot = false;
+        drop_after_loop_snapshot = nullptr;
+    }
     if (!pop_config_race) return;
     pop_config_race = false;
     handler("{\"temp\":26}", 11, command_generation);
@@ -131,18 +146,32 @@ NetworkSnapshot net_snapshot() {
     return network;
 }
 void net_set_local_control(bool local) {
+    if (local == worker_local) return;
+    ++command_generation;
+    network.mqtt_connected = false;
     worker_local = local;
 }
 void net_request_portal(bool) {
     ++portal_requests;
 }
 void net_request_reconnect() {}
+bool net_request_brand(uint8_t expected, uint8_t desired) {
+    expected_brand = expected;
+    requested_brand = desired;
+    return brand_request_available;
+}
+bool net_take_brand_result(bool& saved) {
+    if (!brand_result_ready) return false;
+    brand_result_ready = false;
+    saved = brand_saved;
+    return true;
+}
 void net_request_factory_reset() {
     ++resets;
 }
 bool net_take_config(AppConfig& cfg, NetworkSnapshot& snapshot) {
     if (!config_pending) return false;
-    cfg.brand = BRAND_GREE1;
+    cfg.brand = committed_brand;
     cfg.mqtt_host = configured_broker;
     snapshot = network;
     config_pending = false;
@@ -163,7 +192,8 @@ bool net_service_alive() {
 HeartbeatSnapshot net_heartbeat_snapshot() {
     return {false, 0};
 }
-void net_publish_state(const AppConfig&, const AcState&, bool) {
+void net_publish_state(const AppConfig& cfg, const AcState&, bool) {
+    published_brand = cfg.brand;
     effects += "mqtt ";
 }
 void net_publish_env(const AppConfig&, int, int, bool) {}
@@ -179,18 +209,234 @@ static void command(const char* payload) {
     handler(payload, std::strlen(payload), command_generation);
     loop();
 }
+
+static void act(UiAction action) {
+    ui_action = action;
+    loop();
+}
+
+static void test_control_exit() {
+    network.wifi_connected = network.mqtt_connected = network.service_alive = true;
+    act(UiAction::take_local);
+    require(
+        shown.local_control && shown.wifi_connected && !shown.mqtt_connected && shown.service_alive,
+        "takeover notice reflects the fenced MQTT stream and the existing heartbeat immediately");
+    network.mqtt_connected = true; // worker has established the local-mode subscription
+    const auto local_generation = command_generation;
+    const auto saved = mode_writes;
+    const auto ac_writes = writes, frames = ir_count;
+    const AcState ac = g_state;
+    g_failsafe_report = true;
+    effects.clear();
+    ui_action = UiAction::leave_control;
+    command("{\"temp\":16}");
+    require(persisted_owner == ControlOwnership::remote && !worker_local && !shown.local_control &&
+                !shown.remote_pending && mode_writes == saved + 1 &&
+                command_generation == local_generation + 1,
+            "healthy exit commits one remote handback and advances the worker epoch");
+    require(!shown.mqtt_connected && shown.service_alive && shown.failsafe_armed,
+            "handback notice shows MQTT reconnecting with protection armed by pre-handoff contact");
+    require(writes == ac_writes && frames == ir_count && g_state.temp == ac.temp &&
+                g_state.power == ac.power && g_state.mode == ac.mode && g_state.fan == ac.fan &&
+                effects.find("event ") == std::string::npos && g_failsafe.armed &&
+                !g_failsafe.tripped,
+            "handback drops the pre-handoff command and report and starts a fresh contact guard");
+    act(UiAction::leave_control);
+    require(mode_writes == saved + 1 && command_generation == local_generation + 1,
+            "repeated exit after handback skips storage and mode changes");
+}
+
+static void test_pending_handback() {
+    for (auto missing : {&NetworkSnapshot::wifi_connected, &NetworkSnapshot::mqtt_connected,
+                         &NetworkSnapshot::service_alive}) {
+        network.wifi_connected = network.mqtt_connected = network.service_alive = true;
+        act(UiAction::take_local);
+        network.mqtt_connected = true;
+        const auto epoch = command_generation;
+        const auto saved = mode_writes, ac_writes = writes, frames = ir_count;
+        drop_after_loop_snapshot = missing;
+        act(UiAction::resume_remote);
+        require(worker_local && persisted_owner == ControlOwnership::local &&
+                    !shown.remote_pending && mode_writes == saved &&
+                    shown.notice == std::string("NEED WIFI/MQTT/HB"),
+                "manual resume rejects a link lost after the loop snapshot");
+        network.*missing = true;
+        drop_after_loop_snapshot = missing;
+        act(UiAction::leave_control);
+        require(persisted_owner == ControlOwnership::local_pending && worker_local &&
+                    shown.local_control && shown.remote_pending && mode_writes == saved + 1 &&
+                    command_generation == epoch && !shown.notice[0],
+                "exit durably queues handback when contact is lost after the loop snapshot");
+        network.*missing = true;
+        drop_after_loop_snapshot = missing;
+        loop();
+        require(worker_local && persisted_owner == ControlOwnership::local_pending &&
+                    mode_writes == saved + 1 && !shown.notice[0],
+                "a pending handback ignores stale contact without a new write or denial notice");
+        act(UiAction::leave_control);
+        command("{\"temp\":16}");
+        require(mode_writes == saved + 1, "waiting and duplicate exits do not rewrite flash");
+        network.*missing = true;
+        command("{\"temp\":16}");
+        require(persisted_owner == ControlOwnership::remote && !worker_local &&
+                    !shown.remote_pending && mode_writes == saved + 2 &&
+                    command_generation == epoch + 1 && writes == ac_writes && ir_count == frames,
+                "first healthy loop returns control once and discards old commands without AC I/O");
+        network.*missing = false;
+        loop();
+        network.*missing = true;
+        loop();
+        require(mode_writes == saved + 2 && command_generation == epoch + 1,
+                "later reconnections leave the completed handback alone");
+    }
+}
+
+static void test_reentry_and_storage_failures() {
+    act(UiAction::take_local);
+    network.mqtt_connected = true;
+    network.service_alive = false;
+    const auto epoch = command_generation;
+    const auto saved = mode_writes;
+    store_ok = false;
+    act(UiAction::leave_control);
+    require(worker_local && shown.remote_pending && persisted_owner == ControlOwnership::local &&
+                shown.notice == std::string("NVS FAILED: MODE KEPT") && mode_writes == saved + 1,
+            "failed recording of exit keeps local and reports the storage failure");
+    act(UiAction::leave_control);
+    loop();
+    require(mode_writes == saved + 1, "failed exit persistence is throttled");
+    store_ok = true;
+    test_now_ms += 6000;
+    loop();
+    require(persisted_owner == ControlOwnership::local_pending && shown.remote_pending &&
+                mode_writes == saved + 2,
+            "an exit that could not be saved is retried while still offline");
+
+    store_ok = false;
+    network.service_alive = true;
+    const auto updates = display_updates;
+    act(UiAction::take_local);
+    require(shown.local_control && shown.remote_pending && display_updates > updates &&
+                shown.notice == std::string("NVS FAILED: MODE KEPT") && mode_writes == saved + 3 &&
+                persisted_owner == ControlOwnership::local_pending && command_generation == epoch,
+            "failed reentry reports the still-pending local mode before any automatic handback");
+    store_ok = true;
+    act(UiAction::take_local);
+    require(shown.local_control && !shown.remote_pending &&
+                persisted_owner == ControlOwnership::local && mode_writes == saved + 4 &&
+                command_generation == epoch,
+            "reentry wins against healthy contact and durably cancels the request");
+    const auto after_cancel = display_updates;
+    act(UiAction::take_local);
+    require(display_updates > after_cancel && mode_writes == saved + 4,
+            "already-local takeover acknowledges the UI immediately without another write");
+    test_now_ms += 6000;
+    loop();
+    require(worker_local && mode_writes == saved + 4, "cancelled handback stays local");
+
+    network.service_alive = false;
+    act(UiAction::leave_control);
+    network.service_alive = true;
+    store_ok = false;
+    const auto before_retry = mode_writes;
+    loop();
+    require(shown.local_control && shown.remote_pending &&
+                persisted_owner == ControlOwnership::local_pending &&
+                shown.notice == std::string("NVS FAILED: MODE KEPT") &&
+                mode_writes == before_retry + 1,
+            "failed automatic handback keeps the durable request and shows failure");
+    store_ok = true;
+    loop();
+    require(mode_writes == before_retry + 1 && worker_local,
+            "automatic handback retries are throttled");
+    test_now_ms += 6000;
+    loop();
+    require(!worker_local && !shown.remote_pending && mode_writes == before_retry + 2 &&
+                command_generation == epoch + 1,
+            "automatic handback retries after storage recovers");
+
+    act(UiAction::take_local);
+    network.mqtt_connected = true;
+    store_ok = false;
+    act(UiAction::resume_remote);
+    require(worker_local && !shown.remote_pending,
+            "failed manual resume leaves no automatic request");
+    store_ok = true;
+    act(UiAction::leave_control);
+    require(!worker_local && !shown.remote_pending,
+            "a new healthy exit is attempted immediately after an unrelated manual failure");
+}
+
 int main(int argc, char** argv) {
     if (argc > 1) {
-        persisted_local = std::strcmp(argv[1], "local-boot") == 0;
-        mode_open_ok = persisted_local;
+        mode_open_ok = std::strcmp(argv[1], "local-boot") == 0;
+        persisted_owner = mode_open_ok ? ControlOwnership::local : ControlOwnership::remote;
         setup();
-        require(worker_local && shown.local_control && ir_count == 0,
+        require(worker_local && shown.local_control && !shown.remote_pending && ir_count == 0,
                 "reboot or unreadable ownership stays local without IR");
+        require(shown.ownership_unknown == !mode_open_ok,
+                "display distinguishes unreadable ownership from confirmed LOCAL at boot");
+        network.wifi_connected = network.mqtt_connected = network.service_alive = true;
+        loop();
+        require(worker_local && !mode_writes,
+                "ordinary local and storage faults never auto-release");
+        if (mode_open_ok) {
+            drop_after_loop_snapshot = &NetworkSnapshot::service_alive;
+            act(UiAction::leave_control);
+            require(persisted_owner == ControlOwnership::local_pending && mode_writes == 1,
+                    "heartbeat expiry during exit leaves a durable request for reboot");
+            network = {};
+            setup();
+            require(worker_local && shown.remote_pending && mode_writes == 1 && !ir_count,
+                    "boot restores pending handback without IR or flash writes");
+            network.wifi_connected = network.mqtt_connected = true;
+            loop();
+            require(worker_local && mode_writes == 1, "restored request waits for a heartbeat");
+            network.service_alive = true;
+            loop();
+            require(!worker_local && !shown.remote_pending && mode_writes == 2 && !ir_count,
+                    "restored request hands back on first healthy contact");
+        } else {
+            mode_open_ok = true;
+            store_ok = false;
+            act(UiAction::take_local);
+            require(worker_local && shown.ownership_unknown && mode_writes == 1,
+                    "a failed confirmation leaves ownership unknown");
+            store_ok = true;
+            act(UiAction::take_local);
+            require(
+                worker_local && !shown.remote_pending && !shown.ownership_unknown &&
+                    persisted_owner == ControlOwnership::local && mode_writes == 2 && !ir_count,
+                "explicit takeover after a failed boot read establishes durable local ownership");
+        }
         std::puts("PASS: retained LOCAL and storage-fault startup");
         return 0;
     }
     setup();
     require(ir_count == 0 && !worker_local, "boot restores shadow without sending IR");
+    require(shown.brand == BRAND_MIDEA1, "OLED initially shows the configured IR brand");
+    brand_request_available = false;
+    ui_action = UiAction::save_brand;
+    loop();
+    require(!shown.brand_pending && std::string(shown.notice) == "IR BRAND NOT SAVED",
+            "a rejected brand request reports failure");
+    brand_request_available = true;
+    for (const bool save_succeeds : {false, true}) {
+        ui_action = UiAction::save_brand;
+        loop();
+        require(shown.brand_pending && shown.brand == BRAND_MIDEA1 && ir_count == 0 &&
+                    expected_brand == BRAND_MIDEA1 && requested_brand == BRAND_GREE1,
+                "request carries the original and chosen code; no optimistic brand or IR");
+        brand_result_ready = true;
+        config_pending = brand_saved = save_succeeds;
+        loop();
+        require(
+            !shown.brand_pending && !worker_local && writes == 0 && mode_writes == 0 &&
+                ir_count == 0 && shown.brand == published_brand &&
+                shown.brand == (brand_saved ? BRAND_GREE1 : BRAND_MIDEA1) &&
+                shown.notice == std::string(brand_saved ? "IR BRAND SAVED" : "IR BRAND NOT SAVED"),
+            "worker result updates OLED and published brand without changing AC or control owner");
+    }
     require(std::string(shown.saved_ssid) == "saved-network" &&
                 std::string(shown.mqtt_host) == "broker.example" && shown.mqtt_port == 21883,
             "offline startup shows the saved network and configured broker");
@@ -221,12 +467,15 @@ int main(int argc, char** argv) {
     store_ok = false;
     ui_action = UiAction::take_local;
     loop();
-    require(!worker_local && !persisted_local, "failed persistence cannot acknowledge takeover");
+    require(!worker_local && persisted_owner == ControlOwnership::remote && !shown.local_control &&
+                !shown.remote_pending,
+            "failed persistence cannot acknowledge takeover");
     store_ok = true;
     ui_action = UiAction::take_local;
-    loop();
-    require(worker_local && persisted_local && shown.local_control,
-            "offline physical takeover persists");
+    command("{\"power\":0,\"temp\":16}");
+    require(worker_local && persisted_owner == ControlOwnership::local && shown.local_control &&
+                ir_count == 0 && shown.ac.temp == 24 && shown.ac.power == 1,
+            "confirmed takeover discards a remote command buffered in the same loop");
     const unsigned old_ir = ir_count;
     command("{\"power\":0,\"temp\":16}");
     require(ir_count == old_ir && g_state.power == 1 && g_state.temp == 24,
@@ -238,43 +487,58 @@ int main(int argc, char** argv) {
     require(ir_count == old_ir && g_state.power == 1,
             "local survives stale safety/recovery deadlines");
     effects.clear();
+    committed_brand = BRAND_HAIER1;
+    config_pending = true; // Portal saved a new code before this physical adjustment.
     ui_state = {1, 4, 28, 3};
     ui_action = UiAction::submit_state;
     loop();
-    require(g_state.temp == 28 && g_state.mode == 4 && effects.find("save ir mqtt ") == 0,
-            "local edits use ordered shared commit");
+    require(g_state.temp == 28 && g_state.mode == 4 && frame_brand == BRAND_HAIER1 &&
+                effects.find("save ir mqtt ") != std::string::npos,
+            "physical edit in the same loop as a portal commit uses the newly saved brand");
     ui_action = UiAction::resume_remote;
     loop();
-    require(worker_local && persisted_local, "offline resume denied");
+    require(worker_local && persisted_owner == ControlOwnership::local, "offline resume denied");
     network.wifi_connected = network.mqtt_connected = network.service_alive = true;
     loop();
-    require(worker_local && persisted_local, "reconnection never releases local ownership");
+    require(worker_local && persisted_owner == ControlOwnership::local,
+            "manual resume denial leaves no pending request");
     effects.clear();
     ui_action = UiAction::resume_remote;
     command("{\"power\":0}");
-    require(!worker_local && !persisted_local && g_state.power == 1 &&
+    require(!worker_local && persisted_owner == ControlOwnership::remote && g_state.power == 1 &&
                 effects.find("event ") == std::string::npos,
             "resume drops stale commands and reports");
     require(g_failsafe.armed && !g_failsafe.tripped, "resume resets contact guard");
+    network.mqtt_connected = true; // the worker can now deliver commands on the new subscription
     command("{\"power\":1,\"temp\":28}");
-    require(ir_count == old_ir + 2, "same-value remote request still sends IR");
+    require(ir_count == old_ir + 2 && frame_brand == BRAND_HAIER1,
+            "the next remote request also uses the committed brand");
     const unsigned saved = writes, transmitted = ir_count;
     effects.clear();
     command("{\"unknown\":7}");
     require(writes == saved && ir_count == transmitted &&
                 effects.find("mqtt ") != std::string::npos,
             "unknown-only command echoes without IR or flash");
+    command("{\"brand\":16}");
+    require(g_cfg.brand == BRAND_HAIER1 && published_brand == BRAND_HAIER1 && writes == saved &&
+                ir_count == transmitted,
+            "a brand-only MQTT command cannot reconfigure or transmit");
     network.service_alive = false;
     const uint32_t contact = g_failsafe.last_contact_ms;
     test_now_ms = contact + LINK_LOST_OFF_MS - 1;
     loop();
     require(ir_count == transmitted, "remote protection waits for the full deadline");
     test_now_ms = contact + LINK_LOST_OFF_MS;
+    command("{\"power\":1}");
+    require(ir_count == transmitted + 2 && frame_brand == BRAND_HAIER1 && g_state.power == 0 &&
+                g_failsafe.tripped,
+            "protection turns off after an accepted remote command at the deadline");
     loop();
-    require(ir_count == transmitted + 1 && g_state.power == 0 && g_failsafe.tripped,
-            "remote protection still turns off once");
-    loop();
-    require(ir_count == transmitted + 1, "outage cannot repeat the safety frame");
+    require(ir_count == transmitted + 2, "outage cannot repeat the safety frame");
+    command("{\"power\":1}");
+    require(ir_count == transmitted + 3 && g_state.power == 1 && g_failsafe.tripped,
+            "a later remote command can turn the AC back on during a heartbeat outage");
+    committed_brand = BRAND_GREE1;
     config_pending = true;
     loop();
     require(g_cfg.brand == BRAND_GREE1, "committed portal config reaches control thread");
@@ -300,5 +564,8 @@ int main(int argc, char** argv) {
     ui_action = UiAction::factory_reset;
     loop();
     require(resets == 1, "confirmed factory reset is queued to owner");
+    test_control_exit();
+    test_pending_handback();
+    test_reentry_and_storage_failures();
     std::puts("PASS: offline startup, local arbitration, runtime portal and command compatibility");
 }

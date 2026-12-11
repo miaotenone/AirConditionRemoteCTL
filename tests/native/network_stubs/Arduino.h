@@ -82,9 +82,9 @@ class String {
   private:
     std::string text_;
 };
-inline uint32_t test_now = 1000;
+inline uint64_t test_now = 1000;
 inline uint32_t millis() {
-    return test_now;
+    return static_cast<uint32_t>(test_now);
 }
 inline int digitalRead(int) {
     return HIGH;

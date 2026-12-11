@@ -22,6 +22,7 @@ SUITES = {
         "ac_encoder.cpp",
     ),
     "network_portal": (
+        "net_mqtt.cpp",
         "web_config.cpp",
         "wifi_scan.cpp",
         "portal_page.cpp",
@@ -80,6 +81,8 @@ def main():
         if name == "network_worker":
             for option in (
                 "--allocation-failure",
+                "--brand-save",
+                "--heartbeat-rollover",
                 "--unprovisioned",
                 "--publication-retries",
                 "--scan-coordination",
@@ -87,9 +90,9 @@ def main():
             ):
                 subprocess.run([str(executable), option], cwd=ROOT, check=True)
         if name == "network_portal":
-            for option in ("--boot-recovery", "--late-raw-r"):
+            for option in ("--boot-recovery", "--late-raw-r", "--commit-handoff"):
                 subprocess.run([str(executable), option], cwd=ROOT, check=True)
-    print("All 4 network suites, 5 extra worker scenarios and 2 serial recovery scenarios passed.")
+    print("All 4 network suites, 7 extra worker scenarios and 3 extra portal scenarios passed.")
     return 0
 
 

@@ -34,6 +34,11 @@ class PortalApi:
             "topic_prefix": "ac",
             "device_name": "ac-gateway",
             "brand": "0A",
+            "brand_groups": [
+                {"name": "格力", "first": 0x00, "last": 0x03},
+                {"name": "美的", "first": 0x10, "last": 0x12},
+                {"name": "松下", "first": 0xA0, "last": 0xA1},
+            ],
         }
         self.status = {
             "wifi_connected": False,
@@ -95,6 +100,9 @@ class PortalApi:
         elif url.path == "/save":
             self.posts.append(parse_qs(request.post_data or "", keep_blank_values=True))
             if self.save_code == 200 and self.save_accept:
+                brand = self.posts[-1].get("brand", [""])[0]
+                if brand:
+                    self.config["brand"] = brand.upper()
                 self.status.update(
                     result="testing",
                     wifi_pending=True,
@@ -235,6 +243,74 @@ class PortalBrowserTests(unittest.TestCase):
         self.assertEqual(post.get("mqtt_pass", [""]), [""])
         self.assertNotIn("wifi_open", post)
 
+    def test_brand_picker_restores_exact_codes_and_posts_only_the_edit(self):
+        self.api.config["brand"] = "00"
+        self.open()
+        self.page.locator("summary").click()
+        picker = self.page.get_by_role("combobox", name="空调品牌与码组")
+        expect(picker).to_have_value("00")
+        expect(picker.locator("option:checked")).to_contain_text("格力")
+        self.assertEqual(
+            picker.locator("option").evaluate_all("options => options.map(o => o.value)"),
+            ["00", "01", "02", "03", "10", "11", "12", "A0", "A1", "custom"],
+        )
+        expect(picker.locator('option[value="12"]')).to_contain_text("美的 · 12")
+        picker.select_option("A1")
+        self.save()
+        self.assertEqual(set(self.api.posts[0]), {"brand", "request_id"})
+        self.assertEqual(self.api.posts[0]["brand"], ["A1"])
+
+        self.api.status.update(wifi_connected=True, wifi_pending=False, result="saved")
+        self.page.reload(wait_until="networkidle")
+        self.page.locator("details").evaluate("details => details.open = true")
+        expect(picker.locator("option:checked")).to_have_text("松下 · A1")
+
+    def test_custom_brand_is_preserved_and_can_be_edited_or_replaced(self):
+        self.api.config["brand"] = "FF"
+        self.ready()
+        self.page.locator("summary").click()
+        picker = self.page.get_by_role("combobox", name="空调品牌与码组")
+        code = self.page.get_by_label("空调品牌代码", exact=True)
+        expect(picker).to_have_value("custom")
+        expect(code).to_have_value("FF")
+        self.page.get_by_label("设备名称").fill("other-name")
+        self.save()
+        self.assertNotIn("brand", self.api.posts[0])
+        self.api.status.update(wifi_pending=False, result="saved", message="Settings saved")
+        expect(self.page.locator("#save-message")).to_contain_text("设置已保存")
+        picker.select_option("02")
+        expect(code).to_be_hidden()
+        picker.select_option("custom")
+        expect(code).to_have_value("FF")
+        code.fill("G1")
+        self.page.get_by_role("button", name="保存设置", exact=True).click()
+        self.assertEqual(len(self.api.posts), 1)
+        code.fill("ef")
+        self.page.get_by_role("button", name="保存设置", exact=True).click()
+        self.assertEqual(len(self.api.posts), 2)
+        self.assertEqual(set(self.api.posts[1]), {"brand", "request_id"})
+        self.assertEqual(self.api.posts[1]["brand"][0].upper(), "EF")
+
+    def test_other_field_save_preserves_concurrent_oled_brand(self):
+        self.api.config["brand"] = "00"
+        self.open()
+        self.page.locator("summary").click()
+        self.api.config["brand"] = "11"  # OLED changes the device after this page loaded.
+        self.page.get_by_label("设备名称").fill("renamed")
+        self.save()
+        self.assertNotIn("brand", self.api.posts[0])
+        self.api.status.update(wifi_pending=False, result="saved", message="Settings saved")
+        self.page.reload(wait_until="networkidle")
+        self.page.locator("details").evaluate("details => details.open = true")
+        picker = self.page.get_by_role("combobox", name="空调品牌与码组")
+        expect(picker.locator("option:checked")).to_have_text("美的 · 11")
+        self.api.config["brand"] = "12"
+        picker.select_option("03")
+        picker.select_option("11")  # Undoing a selection also leaves the device brand alone.
+        self.page.get_by_label("设备名称").fill("renamed-again")
+        self.page.get_by_role("button", name="保存设置", exact=True).click()
+        self.assertNotIn("brand", self.api.posts[1])
+
     def test_open_network_requires_explicit_user_choice_before_clearing_password(self):
         # Break caught: open selection being submitted with an old password instead of explicit clear.
         self.ready()
@@ -357,12 +433,15 @@ class PortalBrowserTests(unittest.TestCase):
                 expect(self.page.locator("#save-message")).not_to_contain_text("密码错误")
 
     def test_untrusted_ssid_and_status_message_are_literal_text(self):
-        # Break caught: network/status text becoming executable markup via innerHTML.
-        self.ready()
+        marker = "已核对客厅 &amp; 书房的网络状态"
+        # The scan and status requests start independently when the page opens.
+        self.api.status.update(result="error", message=marker)
+        with self.page.expect_response("**/api/status", timeout=6000) as first_status:
+            self.ready()
         expect(self.page.locator("#networks")).to_contain_text(ATTACK)
         self.assertEqual(self.page.locator("#networks img").count(), 0)
-        self.api.status.update(result="error", message=ATTACK)
-        expect(self.page.locator("#save-message")).to_contain_text(ATTACK, timeout=6000)
+        self.assertEqual(first_status.value.json()["message"], marker)
+        expect(self.page.locator("#save-message")).to_have_text(marker, timeout=6000)
         self.assertEqual(self.page.locator("#save-message img").count(), 0)
         self.assertIsNone(self.page.evaluate("window.ssidExecuted"))
 

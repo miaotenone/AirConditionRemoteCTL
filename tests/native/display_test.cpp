@@ -1,6 +1,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <climits>
+#include "ir_brands.h"
 #include "../../src/display.cpp"
 #include "../../src/buttons.cpp"
 
@@ -17,11 +18,156 @@ static bool has_text(const char* text) {
     return false;
 }
 
+static void require_overview_footer(const char* label) {
+    auto labels = 0;
+    for (const auto& item : u8g2.text) {
+        if (item.y >= 55) {
+            ++labels;
+            require(item.text == label && item.x + item.width < 90,
+                    "the footer has room for the complete gesture or notice");
+        } else {
+            require(item.text != label, "the footer message is not repeated in the slide body");
+        }
+    }
+    require(labels == 1, "the carousel has a single footer message");
+}
+
 static void require_layout() {
     for (const auto& item : u8g2.text) {
         require(item.x >= 0 && item.x + item.width <= 128, "diagnostic text fits width");
         require(item.y > 0 && item.y <= 64, "diagnostic baseline fits height");
     }
+}
+
+static void dashboard_tabs(int selected) {
+    const char* labels[] = {"轮播", "调试", "控制"};
+    int previous_end = 0;
+    for (int index = 0; index < 3; ++index) {
+        auto tab = std::find_if(u8g2.text.begin(), u8g2.text.end(), [&](const TextDraw& item) {
+            return item.text == labels[index] && item.y >= 58;
+        });
+        require(tab != u8g2.text.end(), "dashboard always shows three labeled tabs");
+        require(tab->x >= previous_end && tab->color == (index == selected ? 0 : 1),
+                "dashboard tabs are horizontal and only the selection is reversed");
+        const bool background =
+            std::any_of(u8g2.rectangles.begin(), u8g2.rectangles.end(), [&](const RectDraw& r) {
+                return r.filled && r.x <= tab->x && r.x + r.width >= tab->x + tab->width &&
+                       r.y <= tab->y - tab->height + 1 && r.y + r.height > tab->y;
+            });
+        require(background == (index == selected),
+                "only the selected label has a filled background");
+        previous_end = tab->x + tab->width;
+    }
+}
+
+// Sample the middle of each stroke, clockwise from the top, then the center.
+// Check the rendered number even though the digits are drawn without a font.
+static bool filled_at(int x, int y) {
+    return std::any_of(u8g2.rectangles.begin(), u8g2.rectangles.end(), [&](const RectDraw& r) {
+        return r.filled && x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height;
+    });
+}
+
+static void require_setpoint(int x, int y, unsigned temperature) {
+    static const char* const digits[] = {"1111110", "0110000", "1101101", "1111001", "0110011",
+                                         "1011011", "1011111", "1110000", "1111111", "1111011"};
+    const int strokes[][2] = {{8, 1}, {16, 6}, {16, 18}, {8, 23}, {1, 18}, {1, 6}, {8, 12}};
+    for (unsigned digit : {temperature / 10, temperature % 10}) {
+        for (int i = 0; i < 7; ++i)
+            require(filled_at(x + strokes[i][0], y + strokes[i][1]) == (digits[digit][i] == '1'),
+                    "large segmented digits show the current setpoint");
+        x += 21;
+    }
+    require(has_text("C"), "setpoint includes the Celsius unit");
+}
+
+static void dashboard_tests() {
+    s_nav.reset(millis());
+    s_anim = 0;
+    DisplayInfo info;
+    info.ac.temp = 24;
+    auto draw = [&]() {
+        display_show_info(info);
+        test_now_ms += 40;
+        display_tick();
+        require_layout();
+    };
+    draw();
+    dashboard_tabs(0);
+    require_setpoint(4, 14, 24);
+    require(has_text("设温") && has_text("室温") && has_text("湿度") && has_text("远程") &&
+                has_text("已关") && has_text("OK进入") && has_text("长按工具"),
+            "home distinguishes setpoint, room readings, power, owner and tools gesture");
+    require(std::count_if(u8g2.text.begin(), u8g2.text.end(),
+                          [](const TextDraw& t) { return t.text == "--"; }) == 2,
+            "both unmeasured readings have placeholders");
+    require(has_text("离线"), "home indicates WiFi is offline in plain Chinese");
+    info.wifi_connected = true;
+    draw();
+    require(has_text("待服务"), "linked WiFi alone does not indicate a healthy remote service");
+    info.mqtt_connected = info.service_alive = true;
+    draw();
+    require(has_text("在线"), "healthy remote service is visible without diagnostic shorthand");
+    info.ac.power = AC_POWER_ON;
+    info.env_ok = true;
+    info.room_c = -40;
+    info.humidity = 100;
+    info.portal_active = true;
+    info.failsafe = true;
+    display_navigate(UiEvent::right);
+    draw();
+    dashboard_tabs(1);
+    require(has_text("-40C") && has_text("100%") && has_text("已开") && has_text("热点") &&
+                has_text("保护"),
+            "home keeps live measurements and protection visible");
+    require(std::any_of(u8g2.rectangles.begin(), u8g2.rectangles.end(),
+                        [](const RectDraw& r) {
+                            return !r.filled && r.x >= 43 && r.x + r.width <= 70 && r.width >= 26;
+                        }),
+            "AP badge is visibly separated from the adjacent humidity label");
+    info.notice = "Setup AP open";
+    test_now_ms += 60000;
+    draw();
+    require(has_text("OK进入") && has_text("长按工具配网") && has_text("热点"),
+            "a persistent portal notice never hides the home navigation or setup path");
+    info.notice = "NVS FAILED: MODE KEPT";
+    display_navigate(UiEvent::right);
+    draw();
+    dashboard_tabs(2);
+    require(has_text("保存失败 控制权未变"),
+            "home keeps a rejected takeover visible with the tabs");
+    info.notice = "NVS FAILED: NOT SAVED";
+    draw();
+    require(has_text(info.notice), "a short local state save failure still reaches the dashboard");
+    info.portal_active = false;
+    info.env_ok = false;
+    info.notice = "WiFi authentication failed; old config kept";
+    draw();
+    require(has_text("OK进入") && has_text("长按工具") && !has_text("热点") && !has_text("-40C") &&
+                !has_text("100%"),
+            "home clears expired AP and stale measurements");
+    info.notice = "NVS FAILED: LOCAL";
+    draw();
+    require(has_text("读取失败 本地控制"),
+            "unreadable saved ownership is identified as a read fault");
+    info.notice = "";
+    info.env_ok = true;
+    info.room_c = INT_MIN;
+    info.humidity = INT_MAX;
+    draw();
+    require(has_text("<-999C") && has_text(">9999%"),
+            "oversize readings stay in the sensor column");
+    for (const auto& item : u8g2.text) {
+        if (item.text == "<-999C" || item.text == ">9999%")
+            require(item.x >= 94 && item.x + item.width <= 127, "sensor values fit after labels");
+    }
+    display_navigate(UiEvent::right);
+    display_navigate(UiEvent::ok_short);
+    display_navigate(UiEvent::right);
+    draw();
+    require(has_text("室温") && has_text("-2147483648 C") && has_text("湿度") &&
+                has_text("2147483647%") && has_text("-2147483672 C"),
+            "room slide keeps the complete readings when the normal columns are too narrow");
 }
 
 static void network_detail_tests() {
@@ -45,18 +191,36 @@ static void network_detail_tests() {
         require_layout();
     };
     draw();
+    display_navigate(UiEvent::ok_short);
     display_navigate(UiEvent::right);
     display_navigate(UiEvent::right);
     draw();
-    require(has_text("LINK") && has_text("DEVICE IP 255.255.255.255") && has_text("HEARTBEAT LOST"),
-            "overview identifies the device address and retains heartbeat status");
+    require(has_text("网络") && has_text("本机 IP") && has_text("255.255.255.255") &&
+                has_text("MQTT 未连") && has_text("未收心跳") && has_text("已运行") &&
+                has_text("0") && has_text("天") && has_text("03:25"),
+            "network slide separates the address, transport, heartbeat and uptime");
+    info.heartbeat_seen = true;
+    draw();
+    require(has_text("心跳超时"), "an expired heartbeat is distinct from an unseen one");
+    info.mqtt_connected = info.service_alive = true;
+    info.uptime_s = UINT32_MAX;
+    draw();
+    require(has_text("MQTT 已连") && has_text("心跳正常") && !has_text("服务在线") &&
+                has_text("49710") && has_text("06:28"),
+            "network slide shows each healthy link once");
+    info.uptime_s = 12345;
+    info.ip = "0.0.0.0";
+    draw();
+    require(has_text("--"), "a connected station still waiting for DHCP has no device address");
+    info.ip = "255.255.255.255";
     info.wifi_connected = false;
     draw();
-    require(has_text("DEVICE IP --"), "overview clears the device address on disconnect");
+    require(has_text("无线未连") && has_text("--") && !has_text("255.255.255.255"),
+            "overview clears the device address on disconnect");
+    info.mqtt_connected = info.service_alive = false;
     info.wifi_connected = true;
     draw();
     display_navigate(UiEvent::ok_long);
-    display_navigate(UiEvent::right);
     display_navigate(UiEvent::right);
     display_navigate(UiEvent::ok_short);
     draw();
@@ -130,6 +294,96 @@ static void network_detail_tests() {
     require(has_text("--") && has_text("MQTT DOWN  PORT --"), "missing endpoint has placeholders");
 }
 
+static void home_render_tests() {
+    s_nav.reset(millis());
+    s_anim = 0;
+    DisplayInfo info;
+    info.ac.temp = 19;
+    info.ac.mode = AC_MODE_HEAT;
+    info.ac.fan = AC_FAN_HIGH;
+    auto draw = [&]() {
+        display_show_info(info);
+        test_now_ms += 40;
+        display_tick();
+        require_layout();
+    };
+    draw();
+    dashboard_tabs(0);
+    display_navigate(UiEvent::left);
+    display_navigate(UiEvent::ok_short);
+    draw();
+    display_navigate(UiEvent::right);
+    display_navigate(UiEvent::ok_short);
+    AcState requested;
+    require(display_take_action(requested) == UiAction::take_local, "takeover is requested");
+    info.notice = "NVS FAILED: MODE KEPT";
+    draw();
+    dashboard_tabs(2);
+    require(has_text("保存失败 控制权未变") && has_text("远程"), "failed takeover returns to home");
+    info.notice = "";
+    display_navigate(UiEvent::ok_short);
+    for (bool confirm : {false, true}) {
+        if (confirm) display_navigate(UiEvent::right);
+        draw();
+        require(has_text("本地接管?") && has_text("将暂停服务失联保护") && has_text("取消") &&
+                    has_text("确认"),
+                "takeover explains which protection will pause and shows both choices");
+        for (const auto& item : u8g2.text) {
+            if (item.text == "取消") require(item.color == (confirm ? 1 : 0), "cancel highlight");
+            if (item.text == "确认") require(item.color == (confirm ? 0 : 1), "confirm highlight");
+        }
+    }
+    display_navigate(UiEvent::ok_short);
+    require(display_take_action(requested) == UiAction::take_local, "confirmed home takeover");
+    info.local_control = true;
+    draw();
+    require(has_text("已关") && has_text("制热") && has_text("长按左/右换模式"),
+            "control shows the current operating mode and how to change it");
+    require_setpoint(38, 14, 19);
+    info.notice = "Setup AP open";
+    draw();
+    require(has_text("长按左/右换模式"), "a persistent network notice cannot hide mode selection");
+    for (int value = 16; value <= 30; ++value) {
+        info.ac.temp = value;
+        draw();
+        require_setpoint(38, 14, value);
+    }
+    const char* const modes[] = {"自动", "制冷", "除湿", "送风", "制热"};
+    for (unsigned mode = 0; mode < 5; ++mode) {
+        info.ac.mode = mode;
+        draw();
+        require(has_text(modes[mode]), "control refreshes the operating mode from the shadow");
+    }
+    info.ac.power = AC_POWER_ON;
+    info.ac.temp = 30;
+    info.notice = "NVS FAILED: NOT SAVED";
+    draw();
+    require_setpoint(38, 14, 30);
+    require(has_text("本地") && has_text("已开") && has_text("制热") && has_text(info.notice),
+            "local control refreshes the shadow and shows a failed save");
+    require(filled_at(13, 26) && filled_at(113, 26) && filled_at(113, 22) && !filled_at(13, 22) &&
+                has_text("OK 开关") && has_text("长按OK交还"),
+            "save failure leaves every control gesture readable");
+    display_navigate(UiEvent::ok_long);
+    draw();
+    dashboard_tabs(2);
+    require(has_text("本地") && !has_text("待交还"), "dashboard reflects actual local ownership");
+    info.remote_pending = true;
+    draw();
+    require(has_text("本地") && has_text("待交还") && has_text(info.notice),
+            "an offline exit stays visibly pending even during a storage notice");
+    display_navigate(UiEvent::ok_long);
+    draw();
+    require(has_text("工具") && has_text("待交还"), "the tools menu shows a deferred handback");
+    display_navigate(UiEvent::ok_long);
+    info.notice = "REMOTE CONTROL";
+    info.local_control = info.remote_pending = false;
+    info.wifi_connected = info.mqtt_connected = info.service_alive = true;
+    draw();
+    require(has_text("远程") && has_text("在线") && !has_text("待交还"),
+            "successful automatic handback clears the waiting indicator");
+}
+
 static void navigation_tests() {
     DisplayInfo info;
     info.ac.temp = 24;
@@ -142,14 +396,42 @@ static void navigation_tests() {
     s_nav.reset(millis());
     s_anim = 0;
     display_show_info(info);
+    display_navigate(UiEvent::ok_short);
     test_now_ms += 40;
     display_tick();
-    require(has_text("AUTO"), "auto mode visible");
+    require(has_text("OK 暂停") && !has_text("OK 控制"), "first slide explains pausing");
+    require(has_text("空调") && has_text("已关") && has_text("24") && has_text("设温") &&
+                has_text("未收心跳"),
+            "air conditioner slide shows setpoint, power and remote health");
+    for (int page = 0; page < 4; ++page) {
+        display_navigate(UiEvent::ok_short);
+        test_now_ms += 40;
+        display_tick();
+        require_overview_footer("OK 继续");
+        display_navigate(UiEvent::ok_short);
+        test_now_ms += 40;
+        display_tick();
+        require_overview_footer("OK 暂停");
+        if (page == 3) {
+            require(has_text("固件") && has_text(FW_TAG " / OLED UI8") && has_text(FW_GIT_HASH) &&
+                        has_text("构建") && has_text(__TIME__),
+                    "firmware identifies its release, interface, revision and build time");
+            const bool dated =
+                std::any_of(u8g2.text.begin(), u8g2.text.end(), [](const TextDraw& t) {
+                    return t.text.size() == 10 && t.text.compare(0, 4, __DATE__ + 7) == 0 &&
+                           t.text[4] == '-' && t.text[7] == '-';
+                });
+            require(dated || (has_text("----/--/--") && __DATE__[0] == '?'),
+                    "build date is numeric or explicitly unavailable");
+        }
+        display_navigate(UiEvent::right);
+        display_navigate(UiEvent::ok_short); // arrows pin the new slide, then resume it
+    }
     display_navigate(UiEvent::right);
     test_now_ms += 40;
     display_tick();
-    require(has_text("HOLD") && has_text("ROOM"), "arrow fixes selected page");
-    require(has_text("NOT READ") && !has_text("CHECK SENSOR"),
+    require(has_text("OK 继续") && has_text("环境"), "arrow fixes selected page");
+    require(has_text("等待首次采样") && !has_text("传感器读取失败"),
             "sensor not yet sampled is not reported broken");
     info.env_ok = true;
     info.room_c = 27;
@@ -157,14 +439,23 @@ static void navigation_tests() {
     display_show_info(info);
     test_now_ms += 6000;
     display_tick();
-    require(has_text("ROOM") && has_text("27"), "held page still refreshes live data");
+    require(has_text("环境") && has_text("27 C") && has_text("40%"),
+            "held page still refreshes live data");
+    info.sensor_seen = true;
+    info.env_ok = false;
+    display_show_info(info);
+    test_now_ms += 40;
+    display_tick();
+    require(has_text("传感器读取失败") && !has_text("等待首次采样") && !has_text("27 C"),
+            "a failed reading clears the stale measurement and identifies the fault");
+    info.sensor_seen = false;
+    display_show_info(info);
     display_navigate(UiEvent::ok_long);
-    display_navigate(UiEvent::right);
     display_navigate(UiEvent::right);
     display_navigate(UiEvent::ok_short);
     test_now_ms += 40;
     display_tick();
-    require(has_text("DIAG") && has_text("WIFI") && has_text("1/6"), "menu opens WiFi detail");
+    require(has_text("DIAG") && has_text("WIFI") && has_text("1/6"), "home opens WiFi detail");
     require_layout();
     display_navigate(UiEvent::right);
     test_now_ms += 40;
@@ -192,23 +483,26 @@ static void navigation_tests() {
     display_navigate(UiEvent::ok_short);
     test_now_ms += 40;
     display_tick();
-    require(has_text("DIAG"), "short OK does not leave diagnostics");
-    display_navigate(UiEvent::ok_long);
+    require(has_text("工具") && has_text("网络设置"), "short OK opens tools in diagnostics");
     display_navigate(UiEvent::ok_long);
     test_now_ms += 40;
     display_tick();
-    require(has_text("ROOM") && has_text("HOLD"), "exit restores held overview");
+    dashboard_tabs(1);
+    display_navigate(UiEvent::left);
+    display_navigate(UiEvent::ok_short);
+    // Each entry starts on the first slide. Pin ROOM, then restart its timer.
+    display_navigate(UiEvent::right);
     display_navigate(UiEvent::ok_short);
     test_now_ms += 4999;
     display_tick();
-    require(has_text("ROOM") && has_text("AUTO"), "resume waits whole interval");
+    require(has_text("环境") && has_text("OK 暂停"), "resume waits whole interval");
     test_now_ms += 41;
     display_tick();
     require(s_anim > 0, "resume retains slide animation");
     display_navigate(UiEvent::left);
     test_now_ms += 40;
     display_tick();
-    require(s_anim == 0 && has_text("ROOM") && has_text("HOLD"), "key cancels slide");
+    require(s_anim == 0 && has_text("环境") && has_text("OK 继续"), "key cancels slide");
     info.failsafe = true;
     info.failsafe_armed = true;
     info.heartbeat_seen = true;
@@ -222,7 +516,6 @@ static void navigation_tests() {
     info.snapshot_ms = 1000;
     display_show_info(info);
     display_navigate(UiEvent::ok_long);
-    display_navigate(UiEvent::right);
     display_navigate(UiEvent::right);
     display_navigate(UiEvent::ok_short);
     for (int detail = 0; detail < 6; ++detail) {
@@ -307,38 +600,50 @@ static void buttons_tests() {
         test_now_ms += 10;
         buttons_loop();
     }
-    require(s_nav.automatic && s_nav.page == 0, "unconnected buttons emit no events");
+    require(s_nav.screen == UiScreen::dashboard && s_nav.home_selection == 0,
+            "unconnected buttons emit no events");
     auto sample = [](int pin, int level, uint32_t delta) {
         test_gpio_level[pin] = level;
         test_now_ms += delta;
         buttons_loop();
     };
-    auto click = [&](int pin) {
-        sample(pin, LOW, 10);
-        sample(pin, LOW, 30);
+    auto release = [&](int pin) {
         sample(pin, HIGH, 10);
         sample(pin, HIGH, 30);
     };
-    click(PIN_BUTTON_RIGHT);
+    auto click = [&](int pin) {
+        sample(pin, LOW, 10);
+        sample(pin, LOW, 30);
+        release(pin);
+    };
+    sample(PIN_BUTTON_RIGHT, LOW, 10);
+    sample(PIN_BUTTON_RIGHT, LOW, 900);
+    require(s_nav.home_selection == 0, "holding a dashboard arrow waits for release");
+    release(PIN_BUTTON_RIGHT);
     test_now_ms += 40;
     display_tick();
-    require(has_text("ROOM") && has_text("HOLD"), "GPIO right displays next held page");
+    dashboard_tabs(1);
     click(PIN_BUTTON_LEFT);
     test_now_ms += 40;
     display_tick();
-    require(has_text("AIRCON"), "GPIO left displays previous page");
+    dashboard_tabs(0);
     click(PIN_BUTTON_OK);
-    require(s_nav.automatic, "GPIO OK short resumes auto");
+    click(PIN_BUTTON_OK);
+    require(s_nav.screen == UiScreen::overview && !s_nav.automatic,
+            "GPIO short OK on first slide pauses the carousel");
+    click(PIN_BUTTON_RIGHT);
+    click(PIN_BUTTON_OK);
+    require(s_nav.screen == UiScreen::overview && s_nav.page == 1 && s_nav.automatic,
+            "GPIO short OK on the room page resumes the carousel");
     sample(PIN_BUTTON_OK, LOW, 10);
     sample(PIN_BUTTON_OK, LOW, 30);
     sample(PIN_BUTTON_OK, LOW, 800);
     test_now_ms += 40;
     display_tick();
-    require(has_text("MENU"), "GPIO long opens menu");
+    dashboard_tabs(0);
     sample(PIN_BUTTON_OK, HIGH, 10);
     sample(PIN_BUTTON_OK, HIGH, 30);
-    require(s_nav.screen == UiScreen::menu && s_nav.automatic, "long release never toggles mode");
-    click(PIN_BUTTON_RIGHT);
+    require(s_nav.screen == UiScreen::dashboard, "long release never enters the selected tab");
     click(PIN_BUTTON_RIGHT);
     click(PIN_BUTTON_OK);
     click(PIN_BUTTON_RIGHT);
@@ -392,6 +697,102 @@ static void buttons_tests() {
     require(has_text("boot #12"), "physical key cannot steal manual screen");
     require(s_info.ac.temp == 24 && s_info.ac.power == info.ac.power,
             "input changes no AC snapshot values");
+
+    s_nav.reset(millis());
+    info.local_control = true;
+    info.ac = {AC_POWER_OFF, AC_MODE_AUTO, 27, AC_FAN_HIGH};
+    display_show_info(info);
+    click(PIN_BUTTON_LEFT);
+    click(PIN_BUTTON_OK);
+    require(s_nav.screen == UiScreen::home_control, "GPIO keys enter the local home control");
+    AcState requested;
+    for (int pin : {PIN_BUTTON_LEFT, PIN_BUTTON_RIGHT}) {
+        sample(pin, LOW, 10);
+        sample(pin, LOW, 799);
+        require(display_take_action(requested) == UiAction::none, "799 ms does not change mode");
+        sample(pin, LOW, 1);
+        const auto expected = pin == PIN_BUTTON_LEFT ? AC_MODE_HEAT : AC_MODE_AUTO;
+        require(display_take_action(requested) == UiAction::submit_state &&
+                    requested.mode == expected && requested.power == AC_POWER_OFF &&
+                    requested.temp == 27 && requested.fan == AC_FAN_HIGH,
+                "at 800 ms a held arrow wraps mode and submits the complete shadow");
+        info.ac = requested;
+        display_show_info(info);
+        sample(pin, LOW, 1800);
+        require(display_take_action(requested) == UiAction::none, "a held arrow never repeats");
+        release(pin);
+        require(display_take_action(requested) == UiAction::none, "long release skips temperature");
+    }
+
+    sample(PIN_BUTTON_RIGHT, LOW, 10);
+    sample(PIN_BUTTON_RIGHT, LOW, 30);
+    sample(PIN_BUTTON_RIGHT, HIGH, 769);
+    sample(PIN_BUTTON_RIGHT, HIGH, 30);
+    require(display_take_action(requested) == UiAction::submit_state && requested.temp == 28 &&
+                requested.mode == AC_MODE_AUTO,
+            "releasing at 799 ms still adjusts temperature once");
+
+    test_gpio_level[PIN_BUTTON_LEFT] = LOW;
+    buttons_begin();
+    sample(PIN_BUTTON_LEFT, LOW, 1000);
+    release(PIN_BUTTON_LEFT);
+    require(display_take_action(requested) == UiAction::none, "startup-held arrow is ignored");
+    sample(PIN_BUTTON_LEFT, LOW, 10);
+    sample(PIN_BUTTON_LEFT, LOW, 30);
+    sample(PIN_BUTTON_RIGHT, LOW, 760);
+    release(PIN_BUTTON_RIGHT);
+    sample(PIN_BUTTON_LEFT, LOW, 1000);
+    release(PIN_BUTTON_LEFT);
+    require(display_take_action(requested) == UiAction::none, "a chord cannot submit a mode");
+
+    display_lines("AirCon Gateway", "starting...", "boot #12", "rst SW");
+    sample(PIN_BUTTON_LEFT, LOW, 10);
+    sample(PIN_BUTTON_LEFT, LOW, 900);
+    display_show_info(info);
+    sample(PIN_BUTTON_LEFT, LOW, 10);
+    require(display_take_action(requested) == UiAction::none,
+            "returning from a manual screen cannot turn an existing hold into a mode change");
+    release(PIN_BUTTON_LEFT);
+    require(display_take_action(requested) == UiAction::submit_state && requested.temp == 26 &&
+                requested.mode == AC_MODE_AUTO,
+            "an arrow pressed on the manual screen keeps its original release behavior");
+
+    auto hold_ok = [&]() {
+        sample(PIN_BUTTON_OK, LOW, 10);
+        sample(PIN_BUTTON_OK, LOW, 800);
+        release(PIN_BUTTON_OK);
+    };
+    hold_ok();
+    require(s_nav.screen == UiScreen::dashboard && s_nav.home_selection == 2 &&
+                display_take_action(requested) == UiAction::leave_control &&
+                display_take_action(requested) == UiAction::none,
+            "holding and releasing OK leaves home control with a single handoff request");
+    info.remote_pending = true;
+    display_show_info(info);
+    hold_ok();
+    click(PIN_BUTTON_OK);
+    display_show_info(info); // main may refresh before it consumes the physical key action.
+    require(s_nav.screen == UiScreen::menu &&
+                display_take_action(requested) == UiAction::take_local,
+            "the old display snapshot keeps tool controls closed with cancellation still queued");
+    info.remote_pending = false;
+    display_show_info(info);
+    require(s_nav.screen == UiScreen::control,
+            "post-save display feedback opens the control selected with the physical key");
+    sample(PIN_BUTTON_LEFT, LOW, 10);
+    sample(PIN_BUTTON_LEFT, LOW, 900);
+    require(s_nav.screen == UiScreen::control && s_nav.selection == 0 &&
+                display_take_action(requested) == UiAction::none,
+            "holding an arrow in the tools control menu waits for release");
+    release(PIN_BUTTON_LEFT);
+    require(s_nav.screen == UiScreen::control && s_nav.selection == 4 &&
+                display_take_action(requested) == UiAction::none,
+            "the tools control menu navigates once on arrow release");
+    click(PIN_BUTTON_OK);
+    require(s_nav.screen == UiScreen::menu &&
+                display_take_action(requested) == UiAction::leave_control &&
+                display_take_action(requested) == UiAction::none,
+            "selecting Back with the physical OK key requests handoff once");
 }
 
 static void offline_menu_tests() {
@@ -408,28 +809,33 @@ static void offline_menu_tests() {
         require_layout();
     };
     draw();
-    require(has_text("LOCAL"), "local ownership visible without WiFi");
+    require(has_text("本地"), "local ownership visible without WiFi");
     display_navigate(UiEvent::ok_long);
     display_navigate(UiEvent::ok_short);
     display_navigate(UiEvent::ok_long);
     AcState requested;
     display_take_action(requested);
     draw();
-    require(has_text("MENU") && has_text("> Control"), "menu keeps a visible selection");
+    require(has_text("工具") && has_text("空调设置") && has_text("网络设置") && has_text("调试"),
+            "offline tools show all three common entries");
     display_navigate(UiEvent::ok_short);
     display_navigate(UiEvent::right);
     display_navigate(UiEvent::ok_short);
     display_navigate(UiEvent::right);
     draw();
-    require(has_text("25 C") && has_text("OK SAVE  HOLD CANCEL"),
-            "edit preview and exit are explicit");
+    require(has_text("25 C") && has_text("OK 保存 长按取消"), "edit preview and exit are explicit");
     require(display_take_action(requested) == UiAction::none && s_info.ac.temp == 24,
             "preview cannot mutate state");
     display_navigate(UiEvent::ok_long);
     require(display_take_action(requested) == UiAction::none, "cancel cannot submit");
     display_navigate(UiEvent::ok_long);
+    require(display_take_action(requested) == UiAction::leave_control,
+            "leaving settings while offline requests a deferred handback");
     display_navigate(UiEvent::right);
     display_navigate(UiEvent::ok_short);
+    draw();
+    require(has_text("热点信息") && has_text("关闭热点") && has_text("重新连接"),
+            "network menu exposes credentials and the AP switch separately");
     display_navigate(UiEvent::ok_short);
     draw();
     require(has_text(WIFI_PORTAL_AP_NAME) && has_text("PW " WIFI_PORTAL_AP_PASS) &&
@@ -447,7 +853,7 @@ static void offline_menu_tests() {
     }
     display_request_factory_confirmation();
     draw();
-    require(has_text("FACTORY RESET?") && has_text("> CANCEL") && has_text("ERASE ALL SETTINGS"),
+    require(has_text("恢复出厂?") && has_text("取消") && has_text("清除所有设置"),
             "reset is clearly destructive and defaults to cancel");
     display_navigate(UiEvent::ok_short);
     require(display_take_action(requested) == UiAction::none,
@@ -455,7 +861,12 @@ static void offline_menu_tests() {
     info.notice = "NEED WIFI/MQTT/HB";
     display_show_info(info);
     draw();
-    require(has_text("NEED WIFI/MQTT/HB"), "denied mode changes remain visible on the menu");
+    require(has_text("需") && has_text("WiFi/MQTT/HB"),
+            "denied mode changes remain visible on the menu");
+    info.notice = "Factory reset failed";
+    display_show_info(info);
+    draw();
+    require(has_text("Factory reset failed"), "tools still reports a failed factory reset");
 
     s_nav.reset(millis());
     info.notice = "";
@@ -474,9 +885,11 @@ static void offline_menu_tests() {
     info.notice = "NVS FAILED: NOT SAVED";
     display_show_info(info);
     draw();
-    require(has_text("CONTROL") && has_text("NVS FAILED: NOT SAVED"),
+    require(has_text("空调设置") && has_text("NVS FAILED: NOT SAVED"),
             "failed local save stays visible on the post-save control screen");
     display_navigate(UiEvent::ok_long);
+    require(display_take_action(requested) == UiAction::leave_control,
+            "a previous AC save error does not consume the exit action");
     display_navigate(UiEvent::right);
     display_navigate(UiEvent::ok_short);
     display_navigate(UiEvent::ok_short);
@@ -487,6 +900,99 @@ static void offline_menu_tests() {
     require(has_text(WIFI_PORTAL_AP_NAME) && has_text("PW " WIFI_PORTAL_AP_PASS) &&
                 has_text("http://192.168.4.1"),
             "AP error never overwrites credentials or URL");
+
+    // A transient boot read error can conceal a previously saved handback request.
+    for (bool home : {true, false}) {
+        s_nav.reset(millis());
+        info.ownership_unknown = true;
+        info.remote_pending = false;
+        info.notice = "NVS FAILED: LOCAL";
+        display_show_info(info);
+        display_navigate(home ? UiEvent::left : UiEvent::ok_long);
+        display_navigate(UiEvent::ok_short);
+        require(display_take_action(requested) == UiAction::take_local,
+                "reentry explicitly replaces an unreadable ownership record");
+        display_show_info(info);
+        require(s_nav.screen == (home ? UiScreen::dashboard : UiScreen::menu),
+                "a failed ownership repair leaves the control entry available for retry");
+        display_navigate(UiEvent::ok_short);
+        require(display_take_action(requested) == UiAction::take_local, "retry reaches main");
+        info.ownership_unknown = false;
+        display_show_info(info);
+        require(s_nav.screen == (home ? UiScreen::home_control : UiScreen::control),
+                "a successful local save opens the selected controls");
+    }
+}
+
+static void brand_tool_tests() {
+    s_nav.reset(millis());
+    DisplayInfo info;
+    info.notice = "Setup AP open";
+    auto draw = [&]() {
+        display_show_info(info);
+        test_now_ms += 40;
+        display_tick();
+        require_layout();
+    };
+    display_show_info(info);
+    display_navigate(UiEvent::ok_long);
+    for (int i = 0; i < 3; ++i)
+        display_navigate(UiEvent::right);
+    draw();
+    require(has_text("红外厂商") && has_text("OK 选择"),
+            "IR brand is selectable in tools even with a persistent network notice");
+    display_navigate(UiEvent::ok_short);
+    draw();
+    require(has_text("美的") && has_text("0x10"), "brand editor opens on the configured code");
+    display_navigate(UiEvent::ok_long);
+    info.brand = 0x00;
+    draw();
+    display_navigate(UiEvent::ok_short);
+    AcState unused;
+    for (const auto& group : ir_brand_groups) {
+        for (unsigned code = group.first; code <= group.last; ++code) {
+            char hex[5];
+            std::snprintf(hex, sizeof(hex), "0x%02X", code);
+            draw();
+            require(has_text(group.name) && has_text(hex) && has_text("OK 保存 长按取消") &&
+                        display_take_action(unused) == UiAction::none,
+                    "every documented code shows its brand, unique hex value and save gesture");
+            display_navigate(UiEvent::right);
+        }
+    }
+    display_navigate(UiEvent::ok_long);
+    info.brand = 0xFE;
+    draw();
+    display_navigate(UiEvent::ok_short);
+    draw();
+    require(has_text("自定义") && has_text("0xFE"), "unlisted stored codes remain recognizable");
+    display_navigate(UiEvent::right);
+    info.brand = 0x30; // A portal edit arrives while the physical edit is open.
+    draw();
+    display_navigate(UiEvent::ok_short);
+    uint8_t expected, desired;
+    require(display_take_action(unused) == UiAction::save_brand, "changed brand requests a save");
+    display_brand_choice(expected, desired);
+    require(expected == 0xFE && desired == 0x00,
+            "public API returns the original and desired code");
+    info.brand_pending = true;
+    draw();
+    require(has_text("正在保存厂商") && has_text("红外厂商"), "pending save is visible on tools");
+    info.brand_pending = false;
+    info.notice = "IR BRAND NOT SAVED";
+    draw();
+    require(has_text("厂商保存失败") && has_text("红外厂商"), "failed brand save appears on tools");
+    display_navigate(UiEvent::ok_short);
+    draw();
+    require(has_text("TCL") && has_text("0x30"), "failed edit reopens at the latest actual value");
+    display_navigate(UiEvent::right);
+    display_navigate(UiEvent::ok_short);
+    require(display_take_action(unused) == UiAction::save_brand, "a failed save can be retried");
+    info.brand = 0x40;
+    info.notice = "IR BRAND SAVED";
+    draw();
+    require(has_text("厂商已保存") && has_text("红外厂商"),
+            "confirmed brand save appears on tools");
 }
 
 static void overview_notice_tests() {
@@ -495,6 +1001,7 @@ static void overview_notice_tests() {
     DisplayInfo info;
     info.notice = "NVS FAILED: NOT SAVED";
     display_show_info(info);
+    display_navigate(UiEvent::ok_short);
     for (bool automatic : {false, true}) {
         for (uint8_t page = 0; page < 4; ++page) {
             s_nav.page = page;
@@ -505,21 +1012,52 @@ static void overview_notice_tests() {
             display_tick();
             unsigned dots = 0, selected = 0;
             for (const auto& item : u8g2.rectangles) {
-                if (item.y == 59 && item.width == 4 && item.height == 3) {
+                if (item.y == 58 && item.width == 4 && item.height == 4) {
                     ++dots;
                     if (item.filled && item.x == 102 + page * 7) ++selected;
                 }
             }
             require(dots == 4 && selected == 1, "overview notice preserves all page indicators");
-            require(has_text(automatic ? "AUTO" : "HOLD"),
-                    "overview notice does not erase navigation mode");
-            require(has_text("NVS FAILED: NO"), "overview error fits the left footer");
+            require(filled_at(90, 55) && filled_at(93, 58) == automatic &&
+                        filled_at(95, 55) != automatic,
+                    "overview notice preserves the play triangle or pause bars");
+            require_overview_footer("状态未保存");
             require_layout();
         }
     }
+    for (const auto& example : {std::pair<const char*, const char*>{"Setup AP open", "热点已开启"},
+                                {"Setup AP failed to start", "热点启动失败"},
+                                {"WiFi authentication timed out; old config kept", "认证超时"},
+                                {"Settings saved", "设置已保存"},
+                                {"MQTT port must be 1..65535", "端口无效"}}) {
+        info.notice = example.first;
+        display_show_info(info);
+        for (int page = 0; page < 4; ++page) {
+            display_navigate(UiEvent::right);
+            test_now_ms += 6000;
+            display_tick();
+            require_overview_footer(page == 2 ? example.second : "OK 继续");
+            require_layout();
+        }
+    }
+    display_navigate(UiEvent::right); // firmware -> air conditioner -> room
+    display_navigate(UiEvent::right);
+    display_navigate(UiEvent::ok_short);
+    test_now_ms += 5000;
+    display_tick();
+    require(s_anim > 0 && has_text("端口无效") && filled_at(93, 58),
+            "network notice appears as the network slide enters");
+    for (int frame = 0; frame < 5; ++frame) {
+        test_now_ms += 40;
+        display_tick();
+    }
+    test_now_ms += 5000;
+    display_tick();
+    require_overview_footer("OK 暂停");
+    display_navigate(UiEvent::left); // cancel the transition
 }
 
-static void offline_ap_shortcut_tests() {
+static void offline_network_tests() {
     s_nav.reset(millis());
     s_anim = 0;
     DisplayInfo info;
@@ -527,30 +1065,27 @@ static void offline_ap_shortcut_tests() {
     display_show_info(info);
     display_navigate(UiEvent::ok_long);
     AcState requested;
-    require(display_take_action(requested) == UiAction::open_portal,
-            "offline overview hold requests manual AP instead of the menu");
-    require(s_nav.screen == UiScreen::ap_info, "offline shortcut exposes AP credentials");
-    info.portal_active = true;
-    display_show_info(info);
-    s_nav.screen = UiScreen::ap_info;
-    info.portal_persistent = true;
-    display_show_info(info);
+    require(s_nav.screen == UiScreen::menu && display_take_action(requested) == UiAction::none,
+            "offline tools entry leaves the AP untouched");
+    display_navigate(UiEvent::right);
+    display_navigate(UiEvent::ok_short);
     test_now_ms += 40;
     display_tick();
-    require(has_text("AP OPEN: MANUAL"), "manual AP shows mode rather than a zero countdown");
-    require(has_text("OK BACK  HOLD CLOSE"), "AP footer explains the long-press close gesture");
-    require_layout();
-    display_navigate(UiEvent::ok_long);
-    require(display_take_action(requested) == UiAction::close_portal &&
-                s_nav.screen == UiScreen::overview,
-            "active AP info hold closes setup and returns to overview");
-    require(!s_info.local_control, "AP shortcut never takes LOCAL ownership");
-    // The normal network submenu remains reachable from AP info with short OK.
-    display_navigate(UiEvent::ok_long);
-    display_take_action(requested);
-    display_navigate(UiEvent::ok_short);
-    display_navigate(UiEvent::ok_long);
-    require(s_nav.screen == UiScreen::menu, "offline shortcut retains access to control menu");
+    require(has_text("开启热点"), "network menu offers to open a closed portal");
+    info.portal_active = info.portal_persistent = true;
+    display_show_info(info);
+    for (UiEvent back : {UiEvent::ok_short, UiEvent::ok_long}) {
+        display_navigate(UiEvent::ok_short);
+        test_now_ms += 40;
+        display_tick();
+        require(has_text("手动开启") && has_text("短按/长按 OK 返回"),
+                "manual AP mode and both back gestures are displayed");
+        require_layout();
+        display_navigate(back);
+        require(display_take_action(requested) == UiAction::none &&
+                    s_nav.screen == UiScreen::network,
+                "leaving AP credentials never closes the portal");
+    }
     s_nav.reset(millis());
     info.wifi_connected = true;
     info.mqtt_connected = false;
@@ -577,9 +1112,30 @@ int main() {
                     require(item.x >= 0 && item.x + item.width <= 128, "text fits width");
                     require(item.y > 0 && item.y <= 64, "text baseline fits height");
                 }
-                if (failsafe) require(has_text("SAFE OFF"), "protection visible on every page");
+                if (failsafe) require(has_text("保护关机"), "protection visible on every page");
             }
         }
+    }
+    s_info.service_alive = s_info.mqtt_connected = s_info.wifi_connected = true;
+    for (auto page : s_pages) {
+        s_info.local_control = false;
+        s_info.failsafe = true;
+        u8g2.clearBuffer();
+        page(0);
+        require(has_text("保护关机") && !has_text("服务在线"),
+                "a healthy link never masks a tripped protection");
+        s_info.local_control = true;
+        u8g2.clearBuffer();
+        page(0);
+        require(has_text("本地控制") && !has_text("保护关机"),
+                "local ownership has priority over remote service protection");
+        s_info.local_control = s_info.failsafe = false;
+        u8g2.clearBuffer();
+        page(0);
+        const auto header_labels = std::count_if(u8g2.text.begin(), u8g2.text.end(),
+                                                 [](const TextDraw& t) { return t.y <= 12; });
+        require(header_labels == 1 && has_text("心跳正常") == (page == page_link),
+                "healthy remote service appears on the network slide only");
     }
     s_ok = true;
     s_manual = false;
@@ -591,11 +1147,14 @@ int main() {
     display_lines("AirCon Gateway", "starting...", "boot #12", "rst SW");
     require(has_text("boot #12") && has_text("rst SW"), "boot diagnostics preserved");
     require(s_manual, "manual screens keep pager ownership");
+    dashboard_tests();
     navigation_tests();
+    home_render_tests();
     network_detail_tests();
     buttons_tests();
     offline_menu_tests();
     overview_notice_tests();
-    offline_ap_shortcut_tests();
+    offline_network_tests();
+    brand_tool_tests();
     std::puts("PASS: display layout, persistent safety badge, clipping and diagnostics");
 }

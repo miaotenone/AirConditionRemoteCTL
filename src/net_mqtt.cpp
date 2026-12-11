@@ -1,5 +1,6 @@
 #include "net_mqtt.h"
 #include <WiFi.h>
+#include <esp_timer.h>
 #include <esp_wifi.h>
 #include <PubSubClient.h>
 #include <ArduinoJson.h>
@@ -36,7 +37,12 @@ NetworkMailbox s_mailbox;
 NetworkSnapshot s_snapshot;
 NetworkSettings s_committed;
 bool s_configPending = false, s_timeSynced = false;
-HeartbeatSnapshot s_heartbeat = {false, 0};
+enum class BrandSave { idle, requested, saved, failed };
+BrandSave s_brandSave = BrandSave::idle;
+uint8_t s_expectedBrand = 0, s_desiredBrand = 0;
+enum class ConfigAction { none, reconnect_mqtt, reconfigure };
+ConfigAction s_configAction = ConfigAction::none; // Worker applies transport changes after handoff.
+int64_t s_lastHeartbeatUs = -1; // Monotonic time since boot; -1 until a heartbeat is received.
 bool s_portalRequested = false, s_portalOpen = false;
 bool s_reconnect = false, s_factoryReset = false, s_resetSession = false;
 uint32_t s_sessionGeneration = 1; // worker-only; attached to the MQTT session
@@ -44,6 +50,11 @@ bool s_ntpStarted = false;
 bool s_onlinePending = false;      // worker-only, retried until the broker accepts it
 int s_mqttLastError = 0;           // worker-only, preserved across successful reconnects
 bool s_sessionEstablished = false; // cleared before intentional teardown
+
+bool heartbeat_alive_locked() {
+    return s_lastHeartbeatUs >= 0 &&
+           esp_timer_get_time() - s_lastHeartbeatUs < int64_t(SERVICE_HB_TIMEOUT_MS) * 1000;
+}
 
 void build_topics() {
     s_topicCmd = s_cfg.topic_prefix + "/cmd";
@@ -58,7 +69,7 @@ void mqtt_callback(char* topic, byte* payload, unsigned length) {
     Lock lock;
     if (s_sessionGeneration != s_mailbox.generation()) return;
     if (strcmp(topic, s_topicHb.c_str()) == 0) {
-        s_heartbeat = {true, millis()};
+        s_lastHeartbeatUs = esp_timer_get_time();
     } else if (strcmp(topic, s_topicCmd.c_str()) == 0) {
         s_mailbox.command(reinterpret_cast<const char*>(payload), length, s_sessionGeneration);
     }
@@ -107,28 +118,17 @@ void mqtt_disconnect() {
     s_onlinePending = false;
 }
 
-void committed_config() {
-    NetworkSettings settings;
-    char error[48];
-    if (!config_network_settings(s_cfg, settings, error)) return;
-    mqtt_disconnect();
-    build_topics();
-    s_mqtt.setServer(s_cfg.mqtt_host.c_str(), s_cfg.mqtt_port);
-    WiFi.setHostname(s_cfg.device_name.c_str());
-    Lock lock;
-    if (settings.mqtt_port != s_committed.mqtt_port ||
-        strcmp(settings.mqtt_host, s_committed.mqtt_host) != 0 ||
-        strcmp(settings.mqtt_user, s_committed.mqtt_user) != 0 ||
-        strcmp(settings.mqtt_pass, s_committed.mqtt_pass) != 0) {
-        s_mqttLastError = 0;
+void process_brand_request() {
+    uint8_t expected, desired;
+    {
+        Lock lock;
+        if (s_brandSave != BrandSave::requested) return;
+        expected = s_expectedBrand;
+        desired = s_desiredBrand;
     }
-    // Main may take the new config while the worker is still dialing the broker.
-    s_snapshot.mqtt_connected = false;
-    s_snapshot.mqtt_last_error = s_mqttLastError;
-    s_committed = settings;
-    s_configPending = true;
-    s_mailbox.invalidate();
-    s_heartbeat = {false, 0};
+    const bool saved = config_commit_brand(s_cfg, expected, desired, net_config_committed);
+    Lock lock;
+    s_brandSave = saved ? BrandSave::saved : BrandSave::failed;
 }
 
 void publish_pending(bool reconnect) {
@@ -142,13 +142,17 @@ void publish_pending(bool reconnect) {
         StaticJsonDocument<256> doc;
         char json[256];
         bool valid = !deserializeJson(doc, payload.json);
+        // Main refreshes retained state after consuming the config. Until then,
+        // a reconnect can still see the retired brand in the state mailbox.
+        bool superseded = valid && doc["brand"].as<uint8_t>() != s_cfg.brand;
         doc["online"] = WiFi.status() == WL_CONNECTED && s_mqtt.connected();
         valid = valid && !doc.overflowed() && measureJson(doc) < sizeof(json);
         size_t length = valid ? serializeJson(doc, json, sizeof(json)) : 0;
-        bool sent = valid && s_mqtt.publish(s_topicState.c_str(),
-                                            reinterpret_cast<const uint8_t*>(json), length, true);
+        bool sent = valid && !superseded &&
+                    s_mqtt.publish(s_topicState.c_str(), reinterpret_cast<const uint8_t*>(json),
+                                   length, true);
         Lock lock;
-        s_mailbox.state_result(payload, sent);
+        s_mailbox.state_result(payload, sent || superseded);
     }
     {
         Lock lock;
@@ -169,7 +173,7 @@ void publish_pending(bool reconnect) {
         // A mode transition may have invalidated the copy since it was taken.
         {
             Lock lock;
-            ready = !s_mailbox.local() && payload.generation == s_mailbox.generation();
+            ready = s_mailbox.event_current(payload);
         }
         if (ready) {
             StaticJsonDocument<256> doc;
@@ -233,8 +237,8 @@ void publish_snapshot(NetworkSnapshot& snapshot, bool mqtt, const char* worker_n
     const char* notice = worker_notice[0] ? worker_notice : web_config_notice();
     snprintf(snapshot.notice, sizeof(snapshot.notice), "%s", notice);
     Lock lock;
-    snapshot.service_alive =
-        s_heartbeat.seen && uint32_t(now - s_heartbeat.last_received_ms) < SERVICE_HB_TIMEOUT_MS;
+    if (s_sessionGeneration != s_mailbox.generation()) snapshot.mqtt_connected = false;
+    snapshot.service_alive = heartbeat_alive_locked();
     snapshot.portal_starting = s_portalRequested && s_portalOpen;
     s_snapshot = snapshot;
     if (!before_dial) s_timeSynced = time(nullptr) > 1600000000;
@@ -280,7 +284,7 @@ void worker(void*) {
             {
                 Lock lock;
                 s_mailbox.invalidate();
-                s_heartbeat = {false, 0};
+                s_lastHeartbeatUs = -1;
                 s_snapshot = NetworkSnapshot();
                 snprintf(s_snapshot.notice, sizeof(s_snapshot.notice), "%s",
                          cleared ? "Factory reset; restarting" : "Factory reset failed");
@@ -304,17 +308,23 @@ void worker(void*) {
             was_connected = false;
             retry.reset();
             Lock lock;
-            s_heartbeat = {false, 0};
+            if (reconnect) s_lastHeartbeatUs = -1;
         }
-        bool changed = serial_console_poll(s_cfg);
+        serial_console_poll(s_cfg);
         web_config_loop();
-        if (web_config_take_commit()) changed = true;
-        if (changed) {
+        process_brand_request();
+        if (s_configAction != ConfigAction::none) {
+            mqtt_disconnect(); // Old topics remain in place until the retained offline/LWT handoff.
+            if (s_configAction == ConfigAction::reconfigure) {
 #if OTA_ENABLED
-            if (ota_started) ArduinoOTA.end();
-            ota_started = false;
+                if (ota_started) ArduinoOTA.end();
+                ota_started = false;
 #endif
-            committed_config();
+                build_topics();
+                s_mqtt.setServer(s_cfg.mqtt_host.c_str(), s_cfg.mqtt_port);
+                WiFi.setHostname(s_cfg.device_name.c_str());
+            }
+            s_configAction = ConfigAction::none;
             was_connected = false;
             retry.reset();
         }
@@ -372,6 +382,36 @@ void net_set_command_handler(AcCommandHandler handler) {
     s_handler = handler;
 }
 
+void net_config_committed(const NetworkSettings& settings) {
+    // Only the worker writes s_committed after startup. Main reads it under the lock.
+    const bool broker_changed = settings.mqtt_port != s_committed.mqtt_port ||
+                                strcmp(settings.mqtt_host, s_committed.mqtt_host) ||
+                                strcmp(settings.mqtt_user, s_committed.mqtt_user) ||
+                                strcmp(settings.mqtt_pass, s_committed.mqtt_pass);
+    const bool network_changed = broker_changed ||
+                                 strcmp(settings.topic_prefix, s_committed.topic_prefix) ||
+                                 strcmp(settings.device_name, s_committed.device_name) ||
+                                 strcmp(settings.wifi_ssid, s_committed.wifi_ssid) ||
+                                 strcmp(settings.wifi_pass, s_committed.wifi_pass);
+    Lock lock;
+    if (network_changed) {
+        s_mailbox.invalidate();
+        s_lastHeartbeatUs = -1;
+        if (broker_changed) s_mqttLastError = 0;
+        s_snapshot.mqtt_last_error = s_mqttLastError;
+        s_configAction = ConfigAction::reconfigure;
+    } else if (settings.brand != s_committed.brand && !s_mailbox.local()) {
+        // /cmd has no brand. Fence the old subscription immediately, including
+        // commands already popped by main and bytes still in the old socket.
+        s_mailbox.invalidate_commands();
+        if (s_sessionEstablished && s_configAction == ConfigAction::none)
+            s_configAction = ConfigAction::reconnect_mqtt;
+    }
+    if (s_configAction != ConfigAction::none) s_snapshot.mqtt_connected = false;
+    s_committed = settings;
+    s_configPending = true;
+}
+
 void net_begin(const AppConfig& cfg) {
     if (s_worker) return;
     s_cfg = cfg;
@@ -402,8 +442,7 @@ bool net_command_current(uint32_t generation) {
 
 static NetworkSnapshot current_snapshot_locked() {
     NetworkSnapshot snapshot = s_snapshot;
-    snapshot.service_alive = s_heartbeat.seen && uint32_t(millis() - s_heartbeat.last_received_ms) <
-                                                     SERVICE_HB_TIMEOUT_MS;
+    snapshot.service_alive = heartbeat_alive_locked();
     return snapshot;
 }
 NetworkSnapshot net_snapshot() {
@@ -419,7 +458,8 @@ bool net_service_alive() {
 }
 HeartbeatSnapshot net_heartbeat_snapshot() {
     Lock lock;
-    return s_heartbeat;
+    if (s_lastHeartbeatUs < 0) return {false, 0};
+    return {true, static_cast<uint32_t>(s_lastHeartbeatUs / 1000)};
 }
 bool net_time_synced() {
     Lock lock;
@@ -430,7 +470,9 @@ void net_set_local_control(bool local) {
     if (s_mailbox.local() != local) {
         s_mailbox.set_local(local);
         s_resetSession = true;
-        s_heartbeat = {false, 0};
+        // Fence the old command stream. Ownership alone does not change the service
+        // or the age of its last heartbeat.
+        s_snapshot.mqtt_connected = false;
     }
 }
 void net_request_portal(bool open) {
@@ -447,6 +489,21 @@ void net_request_factory_reset() {
     Lock lock;
     s_factoryReset = true;
     s_mailbox.invalidate();
+}
+bool net_request_brand(uint8_t expected, uint8_t desired) {
+    Lock lock;
+    if (!s_worker || s_factoryReset || s_brandSave != BrandSave::idle) return false;
+    s_expectedBrand = expected;
+    s_desiredBrand = desired;
+    s_brandSave = BrandSave::requested;
+    return true;
+}
+bool net_take_brand_result(bool& saved) {
+    Lock lock;
+    if (s_brandSave != BrandSave::saved && s_brandSave != BrandSave::failed) return false;
+    saved = s_brandSave == BrandSave::saved;
+    s_brandSave = BrandSave::idle;
+    return true;
 }
 bool net_take_config(AppConfig& cfg, NetworkSnapshot& snapshot) {
     NetworkSettings settings;

@@ -24,7 +24,15 @@ static bool g_cmd_pending = false;
 static char g_cmd_buf[256];
 static size_t g_cmd_len = 0;
 static uint32_t g_cmd_generation = 0;
-static bool g_local_control = false;
+static ControlOwnership g_owner = ControlOwnership::remote;
+static bool g_owner_known = false;
+// Keep the exit request in RAM too, so a failed first write can be retried.
+static bool g_remote_requested = false;
+static bool g_remote_retry_delayed = false;
+static uint32_t g_mode_failure_ms = 0;
+static constexpr uint32_t MODE_WRITE_RETRY_MS = 5000;
+static bool g_brand_pending = false;
+static uint8_t g_requested_brand;
 static NetworkSnapshot g_network;
 static char g_notice[48] = "";
 static uint32_t g_notice_ms = 0;
@@ -45,6 +53,10 @@ static FailsafeStatus g_failsafe;
 static bool g_failsafe_report = false; // the event still needs sending
 static AcState g_prev_state;
 
+static bool local_control() {
+    return g_owner != ControlOwnership::remote;
+}
+
 static const char* net_state_name(const NetworkSnapshot& network) {
     if (network.mqtt_connected) return "OK";
     if (network.wifi_connected) return "MQTT?";
@@ -57,6 +69,8 @@ static void refresh_display() {
     displayed = g_network;
     DisplayInfo info;
     info.ac = g_state;
+    info.brand = g_cfg.brand;
+    info.brand_pending = g_brand_pending;
     info.net_state = net_state_name(displayed);
     info.ip = displayed.sta_ip;
     info.saved_ssid = g_cfg.wifi_ssid.c_str();
@@ -85,7 +99,9 @@ static void refresh_display() {
     info.boot_count = boot_diag_count();
     info.boot_reason = boot_diag_reason();
     info.snapshot_ms = millis();
-    info.local_control = g_local_control;
+    info.local_control = local_control();
+    info.remote_pending = g_remote_requested;
+    info.ownership_unknown = !g_owner_known;
     info.portal_active = displayed.portal_active;
     info.portal_starting = displayed.portal_starting;
     info.portal_persistent = displayed.portal_persistent;
@@ -118,7 +134,7 @@ struct MainControlEffects : AcControlEffects {
 static MainControlEffects g_effects;
 
 static void submit_state(const AcState& requested, ControlSource source) {
-    const auto result = ac_control_commit(g_state, requested, g_local_control, source, g_effects);
+    const auto result = ac_control_commit(g_state, requested, local_control(), source, g_effects);
     if (result == ControlCommitResult::volatile_state) show_notice("NVS FAILED: NOT SAVED");
     refresh_display();
 }
@@ -127,37 +143,76 @@ static bool healthy_contact() {
     return g_network.wifi_connected && g_network.mqtt_connected && g_network.service_alive;
 }
 
-static void set_local_control(bool local) {
-    if (local == g_local_control) return;
-    if (!control_mode_transition_allowed(g_local_control, local, healthy_contact())) {
+static void set_ownership(ControlOwnership target) {
+    const bool was_local = local_control();
+    const bool local = target != ControlOwnership::remote;
+    if (!control_mode_transition_allowed(was_local, local, healthy_contact())) {
         show_notice("NEED WIFI/MQTT/HB");
         return;
     }
-    if (!state_store_save_local(local)) {
+    const bool write_needed = target != g_owner || !g_owner_known;
+    if (write_needed && !state_store_save_ownership(target)) {
+        g_remote_retry_delayed = g_remote_requested;
+        g_mode_failure_ms = millis();
         show_notice("NVS FAILED: MODE KEPT");
         return;
     }
-    g_local_control = local;
-    g_cmd_pending = false;
-    g_failsafe_report = false;
-    g_prev_state = {};
-    g_failsafe = control_reset_contact(local, healthy_contact(), millis());
-    net_set_local_control(local);
-    show_notice(local ? "LOCAL: SERVICE PAUSED" : "REMOTE CONTROL");
+    g_owner = target;
+    g_owner_known = true;
+    g_remote_requested = target == ControlOwnership::local_pending;
+    g_remote_retry_delayed = false;
+    if (was_local != local) {
+        g_cmd_pending = false;
+        g_failsafe_report = false;
+        g_prev_state = {};
+        g_failsafe = control_reset_contact(local, healthy_contact(), millis());
+        net_set_local_control(local);
+        g_network =
+            net_snapshot(); // the worker now fences MQTT until its new subscription is ready
+    }
+    if (write_needed)
+        show_notice(g_remote_requested ? "" : local ? "LOCAL: SERVICE PAUSED" : "REMOTE CONTROL");
+    else
+        refresh_display(); // acknowledge reentry even if LOCAL was already saved
+}
+
+static void service_remote_request() {
+    if (!g_remote_requested) return;
+    if (g_remote_retry_delayed && (uint32_t)(millis() - g_mode_failure_ms) < MODE_WRITE_RETRY_MS)
+        return;
+    // A durable request can wait on the loop sample. Recheck a possible handback
+    // at the decision itself: the heartbeat or either link may have expired.
+    if (g_owner == ControlOwnership::local_pending && !healthy_contact()) return;
+    g_network = net_snapshot();
+    const auto target =
+        healthy_contact() ? ControlOwnership::remote : ControlOwnership::local_pending;
+    if (target != g_owner) set_ownership(target);
 }
 
 static void ui_loop() {
     AcState requested;
     switch (display_take_action(requested)) {
     case UiAction::take_local:
-        set_local_control(true);
+        set_ownership(ControlOwnership::local);
+        break;
+    case UiAction::leave_control:
+        g_remote_requested = local_control();
         break;
     case UiAction::resume_remote:
-        set_local_control(false);
+        g_network = net_snapshot();
+        set_ownership(ControlOwnership::remote);
         break;
     case UiAction::submit_state:
         submit_state(requested, ControlSource::local);
         break;
+    case UiAction::save_brand: {
+        if (g_brand_pending) break;
+        uint8_t expected;
+        display_brand_choice(expected, g_requested_brand);
+        g_brand_pending = net_request_brand(expected, g_requested_brand);
+        show_notice(g_brand_pending ? "IR BRAND SAVING" : "IR BRAND NOT SAVED");
+        break;
+    }
     case UiAction::open_portal:
         net_request_portal(true);
         break;
@@ -178,7 +233,7 @@ static void ui_loop() {
 // Copy the incoming command out of the MQTT callback (which is not
 // null-terminated and runs inside the client loop) for later processing.
 static void on_command(const char* payload, size_t len, uint32_t generation) {
-    if (g_local_control) return;
+    if (local_control()) return;
     if (len >= sizeof(g_cmd_buf)) len = sizeof(g_cmd_buf) - 1;
     memcpy(g_cmd_buf, payload, len);
     g_cmd_buf[len] = '\0';
@@ -188,7 +243,7 @@ static void on_command(const char* payload, size_t len, uint32_t generation) {
 }
 
 static void apply_pending_command() {
-    if (g_local_control || !net_command_current(g_cmd_generation)) return;
+    if (local_control() || !net_command_current(g_cmd_generation)) return;
     StaticJsonDocument<256> doc;
     if (deserializeJson(doc, g_cmd_buf, g_cmd_len)) {
         Serial.println("[cmd] bad json, ignored");
@@ -267,14 +322,14 @@ static void dht_loop() {
 // After five minutes of no contact we send one IR "off" and say so as soon as
 // we can reach the service again.
 static void failsafe_loop() {
-    if (g_local_control) {
+    if (local_control()) {
         g_failsafe_report = false;
         return;
     }
     uint32_t now = millis();
     bool healthy = healthy_contact();
     FailsafeAction action =
-        control_failsafe_action(g_failsafe, healthy, now, LINK_LOST_OFF_MS, g_local_control);
+        control_failsafe_action(g_failsafe, healthy, now, LINK_LOST_OFF_MS, local_control());
 
     if (healthy) {
         g_failsafe.last_contact_ms = now;
@@ -339,18 +394,20 @@ void setup() {
         Serial.println("[state] nothing remembered; using the configured initial state");
     }
     ac_state_clamp(g_state);
-    if (!state_store_load_local(g_local_control)) {
-        g_local_control = true; // unreadable ownership must not silently hand off
+    g_owner_known = state_store_load_ownership(g_owner);
+    if (!g_owner_known) {
+        g_owner = ControlOwnership::local; // unreadable ownership must not silently hand off
         snprintf(g_notice, sizeof(g_notice), "NVS FAILED: LOCAL");
         g_notice_ms = millis();
     }
+    g_remote_requested = g_owner == ControlOwnership::local_pending;
     pinMode(PIN_BOOT, INPUT_PULLUP);
     ir_module_begin();
     dht_begin();
     refresh_display();
     buttons_begin();
     net_set_command_handler(on_command);
-    net_set_local_control(g_local_control);
+    net_set_local_control(local_control());
     net_begin(g_cfg);
 
     net_publish_state(g_cfg, g_state, true);
@@ -361,21 +418,26 @@ void setup() {
 
 void loop() {
     g_network = net_snapshot();
-    // Physical intents win this loop's arbitration, before remote commands or
-    // protection. WiFi/MQTT/portal/serial/OTA library waits live on the worker.
     buttons_loop();
     if (reset_button_hold_detected()) display_request_factory_confirmation();
-    ui_loop();
-    net_loop();
+    net_loop(); // Copy a pending command. It has no effect until arbitration below.
+    // The worker commits the settings before reporting success. Read its result first
+    // so a completion arriving mid-loop is displayed with the corresponding config.
+    bool brand_saved = false;
+    const bool brand_finished = g_brand_pending && net_take_brand_result(brand_saved);
     if (net_take_config(g_cfg, g_network)) {
         net_publish_state(g_cfg, g_state, g_network.mqtt_connected);
         refresh_display();
     }
-    static bool portal_seen = false;
-    const bool portal_open = g_network.portal_active || g_network.portal_starting;
-    if (portal_open && !portal_seen) display_request_ap_info();
-    portal_seen = portal_open;
-
+    if (brand_finished) {
+        g_brand_pending = false;
+        show_notice(brand_saved && g_cfg.brand == g_requested_brand ? "IR BRAND SAVED"
+                                                                    : "IR BRAND NOT SAVED");
+    }
+    // Adopt committed configuration before sending any IR. A physical takeover
+    // still takes precedence over the copied remote command and protection.
+    ui_loop();
+    service_remote_request(); // physical reentry can cancel a handback on this very heartbeat
     if (g_cmd_pending) {
         g_cmd_pending = false;
         apply_pending_command();

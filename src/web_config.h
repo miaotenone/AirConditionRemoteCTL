@@ -20,7 +20,6 @@ bool web_config_persistent();
 bool web_config_wifi_pending();
 unsigned web_config_seconds();
 const char* web_config_notice();
-bool web_config_take_commit();
 // Shared portal/serial validation and staged WiFi replacement, worker-only.
 bool web_config_apply(const NetworkConfigPatch& patch, char (&error)[48]);
 

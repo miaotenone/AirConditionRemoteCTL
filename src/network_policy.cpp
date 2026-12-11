@@ -64,9 +64,12 @@ void NetworkMailbox::set_local(bool value) {
     invalidate();
 }
 void NetworkMailbox::invalidate() {
+    invalidate_commands();
+    event_pending_ = event_sent_ = false;
+}
+void NetworkMailbox::invalidate_commands() {
     ++generation_;
     command_head_ = command_count_ = 0;
-    event_pending_ = event_sent_ = false;
 }
 bool NetworkMailbox::command(const char* text, size_t length, uint32_t generation) {
     if (local_ || generation != generation_ || !text || length >= sizeof(commands_[0].payload) ||
@@ -137,7 +140,11 @@ bool NetworkMailbox::take_event(NetworkPayload& out) {
     return true;
 }
 void NetworkMailbox::event_result(const NetworkPayload& out, bool sent) {
-    if (sent && !local_ && out.generation == generation_ && out.sequence == event_.sequence &&
-        event_pending_)
-        event_sent_ = true;
+    if (sent && event_current(out)) event_sent_ = true;
+}
+bool NetworkMailbox::event_current(const NetworkPayload& out) const {
+    // A brand change revokes commands. This report still belongs to the same
+    // service until a full invalidation clears its slot or a new report replaces it.
+    return !local_ && event_pending_ && !event_sent_ && out.generation == event_.generation &&
+           out.sequence == event_.sequence;
 }

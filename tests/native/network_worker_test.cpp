@@ -3,6 +3,7 @@
 #include "serial_console.h"
 #include "wifi_scan.h"
 #include <PubSubClient.h>
+#include <Preferences.h>
 #include <esp_wifi.h>
 #include <freertos/task.h>
 #include <ArduinoOTA.h>
@@ -40,7 +41,15 @@ void web_config_open(bool persistent) {
 void web_config_close() {
     portal_active = false;
 }
-void web_config_loop() {}
+void web_config_loop() {
+    if (portal_committed) {
+        portal_committed = false;
+        NetworkSettings settings;
+        char error[48];
+        if (config_network_settings(*worker_config, settings, error))
+            net_config_committed(settings);
+    }
+}
 bool web_config_active() {
     return portal_active;
 }
@@ -55,11 +64,6 @@ unsigned web_config_seconds() {
 }
 const char* web_config_notice() {
     return "";
-}
-bool web_config_take_commit() {
-    bool value = portal_committed;
-    portal_committed = false;
-    return value;
 }
 bool web_config_reset() {
     return reset_success;
@@ -337,6 +341,210 @@ int main(int argc, char** argv) {
         expect("task allocation failure stays offline and visibly reports failure",
                !test_worker && !net_connected() &&
                    std::strstr(net_snapshot().notice, "allocation failed"));
+        expect("missing worker refuses brand save", !net_request_brand(cfg.brand, 0x20));
+        return failures ? 1 : 0;
+    }
+    if (argc > 1 && std::strcmp(argv[1], "--heartbeat-rollover") == 0) {
+        const uint64_t wrap = UINT64_C(1) << 32;
+        const uint64_t received_at = wrap - 10;
+        auto& mqtt = *PubSubClient::instance;
+        char hb[] = "ac/hb", cmd[] = "ac/cmd";
+        byte payload[] = "{\"temp\":23}";
+        WiFi.status_value = WL_CONNECTED;
+        net_set_command_handler(handler);
+        net_begin(cfg);
+        unsigned tick = 0;
+        test_worker_tick = [&]() {
+            if (++tick == 1) {
+                expect("connected broker alone has no heartbeat",
+                       net_connected() && !net_service_alive() && !net_heartbeat_snapshot().seen);
+                test_now = received_at;
+                mqtt.callback(hb, payload, 0);
+                test_now += SERVICE_HB_TIMEOUT_MS - 1;
+                expect("recent heartbeat survives a millis rollover", net_snapshot().service_alive);
+                ++test_now;
+                expect("heartbeat expires exactly at its deadline", !net_service_alive());
+                // Stage a config handoff while leaving the same WiFi/MQTT session up.
+                expect("config handoff scheduled", net_request_brand(cfg.brand, cfg.brand));
+            } else {
+                test_now = received_at + wrap + 5;
+                NetworkSnapshot committed;
+                expect("config snapshot cannot revive a heartbeat after a full clock cycle",
+                       net_take_config(cfg, committed) && committed.wifi_connected &&
+                           committed.mqtt_connected && !committed.service_alive);
+                expect("live snapshot stays expired on a continuously connected broker",
+                       !net_snapshot().service_alive && !net_service_alive() &&
+                           mqtt.connect_calls == 1);
+                mqtt.callback(cmd, payload, sizeof(payload) - 1);
+                net_loop();
+                expect("remote command delivery is independent of heartbeat expiry",
+                       handler_calls == 1 && net_command_current(delivered_generation));
+                const auto last = net_heartbeat_snapshot();
+                expect("expiry preserves historical heartbeat diagnostics",
+                       last.seen && last.last_received_ms == uint32_t(received_at));
+                mqtt.callback(hb, payload, 0);
+                expect("a real new heartbeat restores liveness and updates diagnostics",
+                       net_service_alive() &&
+                           net_heartbeat_snapshot().last_received_ms == millis());
+                test_now += 2 * wrap;
+                expect("a missed expiry poll cannot revive a heartbeat after multiple wraps",
+                       !net_service_alive());
+                throw StopWorker{};
+            }
+        };
+        try {
+            test_worker(test_worker_arg);
+        } catch (const StopWorker&) {
+        }
+        return failures ? 1 : 0;
+    }
+    if (argc > 1 && std::strcmp(argv[1], "--brand-save") == 0) {
+        auto& mqtt = *PubSubClient::instance;
+        char cmd[] = "ac/cmd", hb[] = "ac/hb";
+        byte payload[] = "{\"temp\":23}";
+        bool saved = false;
+        AppConfig loaded;
+        NetworkSnapshot snapshot;
+        AcState state;
+        unsigned tick = 0;
+        size_t published_before_save = 0;
+        unsigned previous_dials = 0;
+        uint32_t heartbeat_ms = 0;
+        cfg.initial.temp = 27;
+        net_begin(cfg);
+        net_set_command_handler(handler);
+        expect("offline brand save admitted", net_request_brand(cfg.brand, 0x20));
+        expect("admission does not write on main or complete early",
+               Preferences::values.empty() && !net_take_brand_result(saved));
+        expect("second brand request refused while queued", !net_request_brand(cfg.brand, 0x30));
+        test_worker_tick = [&]() {
+            ++tick;
+            if (tick == 1) {
+                expect("completed result reserves slot until taken",
+                       !net_request_brand(0x20, 0x30));
+                expect("offline worker persisted brand and original settings",
+                       net_take_brand_result(saved) && saved && config_store_load(loaded) &&
+                           loaded.brand == 0x20 && loaded.wifi_ssid == "known-good" &&
+                           loaded.initial.temp == 27);
+                expect("result and complete offline config are consumed once",
+                       !net_take_brand_result(saved) && net_take_config(cfg, snapshot) &&
+                           !snapshot.wifi_connected && cfg.brand == 0x20 &&
+                           cfg.mqtt_host == "broker" && !net_take_config(cfg, snapshot));
+                Preferences::write_ok = false;
+                expect("next brand request admitted", net_request_brand(0x20, 0x30));
+            } else if (tick == 2) {
+                expect("write failure preserves live and durable brand",
+                       net_take_brand_result(saved) && !saved && !net_take_config(cfg, snapshot) &&
+                           worker_config->brand == 0x20 && config_store_load(loaded) &&
+                           loaded.brand == 0x20);
+                Preferences::write_ok = true;
+                expect("request racing another editor admitted", net_request_brand(0x20, 0x30));
+                worker_config->brand = 0x40;
+                worker_config->device_name = "edited";
+                config_store_save(*worker_config);
+                portal_committed = true;
+            } else if (tick == 3) {
+                expect("mismatched original brand preserves competing commit and handoff",
+                       net_take_brand_result(saved) && !saved && net_take_config(cfg, snapshot) &&
+                           cfg.brand == 0x40 && cfg.device_name == "edited" &&
+                           config_store_load(loaded) && loaded.brand == 0x40);
+                expect("request races an unrelated config edit", net_request_brand(0x40, 0x50));
+                worker_config->mqtt_port = 1884;
+                portal_committed = true;
+            } else if (tick == 4) {
+                expect("successful brand save merges latest fields into storage and handoff",
+                       net_take_brand_result(saved) && saved && net_take_config(cfg, snapshot) &&
+                           cfg.brand == 0x50 && cfg.mqtt_port == 1884 &&
+                           config_store_load(loaded) && loaded.brand == 0x50 &&
+                           loaded.mqtt_port == 1884 && loaded.device_name == "edited");
+                WiFi.status_value = WL_CONNECTED;
+                net_publish_state(cfg, state, false);
+            } else if (tick == 5) {
+                mqtt.callback(hb, payload, 0);
+                heartbeat_ms = net_heartbeat_snapshot().last_received_ms;
+                mqtt.callback(cmd, payload, sizeof(payload) - 1);
+                net_loop();
+                mqtt.callback(cmd, payload, sizeof(payload) - 1);
+                published_before_save = mqtt.published.size();
+                previous_dials = mqtt.connect_calls;
+                expect("failsafe report awaiting worker send before brand change",
+                       !net_publish_event(cfg, "failsafe_off", state));
+                expect("remote brand edit admitted with popped and queued commands",
+                       net_command_current(delivered_generation) && net_request_brand(0x50, 0x60));
+            } else if (tick == 6) {
+                net_loop();
+                expect("old commands revoked and recent heartbeat preserved across brand change",
+                       handler_calls == 1 && !net_command_current(delivered_generation) &&
+                           net_service_alive() &&
+                           net_heartbeat_snapshot().last_received_ms == heartbeat_ms);
+                expect("fresh config reaches main before it refreshes retained state",
+                       net_take_brand_result(saved) && saved && net_take_config(cfg, snapshot) &&
+                           cfg.brand == 0x60);
+                bool stale = false;
+                for (size_t i = published_before_save; i < mqtt.published.size(); ++i)
+                    if (mqtt.published[i].topic == "ac/state") stale = true;
+                expect("brand cutover does not replay the old retained state", !stale);
+                net_publish_state(cfg, state, true);
+                // An unread command can arrive late if the original TCP stream survives.
+                if (mqtt.connect_calls == previous_dials)
+                    mqtt.callback(cmd, payload, sizeof(payload) - 1);
+                net_loop();
+                expect("old stream cannot deliver a late command after main adopts the new brand",
+                       handler_calls == 1);
+                mqtt.callback(cmd, payload, sizeof(payload) - 1);
+                net_loop();
+                expect("new-brand commands work under the same remote authority",
+                       handler_calls == 2 && net_command_current(delivered_generation));
+                Preferences::write_ok = false;
+                expect("already applied target is idempotent", net_request_brand(0x50, 0x60));
+                previous_dials = mqtt.connect_calls;
+            } else if (tick == 7) {
+                expect("idempotent brand result requires no write or MQTT reconnect",
+                       net_take_brand_result(saved) && saved &&
+                           mqtt.connect_calls == previous_dials);
+                expect("refreshed retained state reports committed numeric brand",
+                       mqtt.published.back().topic == "ac/state" &&
+                           mqtt.published.back().retained &&
+                           mqtt.published.back().payload.find("\"brand\":96") != std::string::npos);
+                Preferences::write_ok = true;
+                expect("pending failsafe report survives OLED edit and gets acknowledged",
+                       net_publish_event(cfg, "failsafe_off", state));
+                net_set_local_control(true);
+            } else if (tick == 8) {
+                expect("a quick local visit can hand back on the same service heartbeat",
+                       net_connected() && net_service_alive() &&
+                           net_heartbeat_snapshot().last_received_ms == heartbeat_ms);
+                previous_dials = mqtt.connect_calls;
+                mqtt.callback(hb, payload, 0);
+                expect("local brand change admitted", net_request_brand(0x60, 0));
+            } else if (tick == 9) {
+                expect("local brand change keeps the established session and heartbeat",
+                       net_take_brand_result(saved) && saved && net_take_config(cfg, snapshot) &&
+                           cfg.brand == 0 && net_service_alive() && net_connected() &&
+                           mqtt.connect_calls == previous_dials);
+                mqtt.callback(cmd, payload, sizeof(payload) - 1);
+                net_loop();
+                expect("local authority still rejects remote commands", handler_calls == 2);
+                heartbeat_ms = net_heartbeat_snapshot().last_received_ms;
+                net_set_local_control(false);
+                mqtt.callback(cmd, payload, sizeof(payload) - 1);
+                net_loop();
+                expect("handback fences the old stream until the new subscription is ready",
+                       handler_calls == 2 && !net_connected());
+            } else {
+                expect("handback retains the last service contact without extending its lifetime",
+                       net_connected() && net_service_alive() &&
+                           net_heartbeat_snapshot().last_received_ms == heartbeat_ms);
+                mqtt.callback(cmd, payload, sizeof(payload) - 1);
+                net_loop();
+                expect("fresh commands work after automatic handback", handler_calls == 3);
+                throw StopWorker{};
+            }
+        };
+        try {
+            test_worker(test_worker_arg);
+        } catch (const StopWorker&) {
+        }
         return failures ? 1 : 0;
     }
     if (argc > 1 && std::strcmp(argv[1], "--unprovisioned") == 0) {

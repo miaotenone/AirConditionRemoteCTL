@@ -5,6 +5,7 @@
 #include <string.h>
 
 namespace {
+bool save_settings(const NetworkSettings& settings, const AcState& initial);
 template <size_t N> bool field(char (&out)[N], const String& value, char (&error)[48]) {
     if (value.length() >= N) {
         snprintf(error, sizeof(error), "Stored configuration field too long");
@@ -14,9 +15,7 @@ template <size_t N> bool field(char (&out)[N], const String& value, char (&error
     return true;
 }
 bool write_settings(const NetworkSettings& settings, void* context) {
-    AppConfig next = *static_cast<AppConfig*>(context);
-    config_apply_network_settings(next, settings);
-    return config_store_save(next);
+    return save_settings(settings, *static_cast<AcState*>(context));
 }
 } // namespace
 
@@ -48,12 +47,13 @@ void config_apply_network_settings(AppConfig& cfg, const NetworkSettings& settin
 }
 
 bool config_commit_network_settings(AppConfig& cfg, const NetworkSettings& staged, bool wifi_tested,
-                                    char (&error)[48]) {
+                                    char (&error)[48], ConfigCommitHandler on_commit) {
     NetworkSettings current;
     if (!config_network_settings(cfg, current, error)) return false;
-    if (!network_settings_commit(current, staged, wifi_tested, write_settings, &cfg, error))
+    if (!network_settings_commit(current, staged, wifi_tested, write_settings, &cfg.initial, error))
         return false;
     config_apply_network_settings(cfg, current);
+    if (on_commit) on_commit(current);
     return true;
 }
 
@@ -115,13 +115,8 @@ bool config_store_load(AppConfig& cfg) {
     return true;
 }
 
-bool config_store_save(const AppConfig& cfg) {
-    NetworkSettings settings;
-    char error[48];
-    if (!config_network_settings(cfg, settings, error)) {
-        Serial.printf("[cfg] %s\n", error);
-        return false;
-    }
+namespace {
+bool save_settings(const NetworkSettings& settings, const AcState& initial) {
     DynamicJsonDocument doc(2048);
     doc["wifi_ssid"] = settings.wifi_ssid;
     doc["wifi_pass"] = settings.wifi_pass;
@@ -132,10 +127,10 @@ bool config_store_save(const AppConfig& cfg) {
     doc["topic_prefix"] = settings.topic_prefix;
     doc["device_name"] = settings.device_name;
     doc["brand"] = settings.brand;
-    doc["init_power"] = cfg.initial.power;
-    doc["init_mode"] = cfg.initial.mode;
-    doc["init_temp"] = cfg.initial.temp;
-    doc["init_fan"] = cfg.initial.fan;
+    doc["init_power"] = initial.power;
+    doc["init_mode"] = initial.mode;
+    doc["init_temp"] = initial.temp;
+    doc["init_fan"] = initial.fan;
     char json[2048];
     if (doc.overflowed() || measureJson(doc) >= sizeof(json)) return false;
     size_t length = serializeJson(doc, json, sizeof(json));
@@ -145,6 +140,32 @@ bool config_store_save(const AppConfig& cfg) {
     prefs.end();
     if (!saved) Serial.println("[cfg] configuration write failed");
     return saved;
+}
+} // namespace
+
+bool config_store_save(const AppConfig& cfg) {
+    NetworkSettings settings;
+    char error[48];
+    if (!config_network_settings(cfg, settings, error)) {
+        Serial.printf("[cfg] %s\n", error);
+        return false;
+    }
+    return save_settings(settings, cfg.initial);
+}
+
+bool config_commit_brand(AppConfig& cfg, uint8_t expected, uint8_t desired,
+                         ConfigCommitHandler on_commit) {
+    if (cfg.brand != desired && cfg.brand != expected) return false;
+    NetworkSettings settings;
+    char error[48];
+    if (!config_network_settings(cfg, settings, error)) return false;
+    if (cfg.brand != desired) {
+        settings.brand = desired;
+        if (!save_settings(settings, cfg.initial)) return false;
+        cfg.brand = desired;
+    }
+    if (on_commit) on_commit(settings);
+    return true;
 }
 
 bool config_store_clear() {

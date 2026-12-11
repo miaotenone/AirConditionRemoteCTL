@@ -16,15 +16,15 @@
 #define PIN_DHT 4
 
 // ---- BOOT button (GPIO0, on the dev board already) ----
-// Held down for a few seconds this wipes the WiFi + app config and reboots into
-// the config portal -- re-provisioning a device that moved house without a
-// serial cable. INPUT_PULLUP: the button shorts the pin to GND.
+// A long hold opens the factory reset confirmation on the OLED. The user
+// must select and confirm the reset with the navigation keys to erase config.
+// INPUT_PULLUP: the button shorts the pin to GND.
 // NOTE: the pin is also the boot-mode strap, so it must be pressed AFTER power
 // on / reset. Holding it while powering up drops the board into the download
 // mode instead.
 #define PIN_BOOT 0
 
-// ---- Optional read-only OLED navigation (candidate pins; verify actual board) ----
+// ---- Optional OLED navigation and local control keys ----
 // Normally-open momentary switches to GND, INPUT_PULLUP, active LOW.
 // Do not feed 5V into these GPIOs or share the BOOT/reset wiring.
 #define PIN_BUTTON_LEFT 25

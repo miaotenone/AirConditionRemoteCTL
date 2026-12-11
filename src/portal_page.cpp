@@ -14,12 +14,12 @@ const char kPortalPage[] = R"portal(<!doctype html>
 :root{--ice:#edf5f8;--paper:#fff;--ink:#213e48;--muted:#526c77;--line:#cbdde4;--teal:#086c70;--wash:#e9f6f4;--error:#a1372c;--error-wash:#fff2ed;--focus:#145ca8}
 *{box-sizing:border-box}
 body{margin:0;background:var(--ice);color:var(--ink);font:15px/1.6 -apple-system,BlinkMacSystemFont,"PingFang SC","Hiragino Sans GB","Microsoft YaHei","Noto Sans CJK SC",sans-serif}
-button,input,summary{font:inherit}
+button,input,select,summary{font:inherit}
 button,a,input,summary{-webkit-tap-highlight-color:transparent}
 button,a,summary{touch-action:manipulation}
 button{cursor:pointer}
 button:disabled{cursor:default;opacity:.6}
-button:focus-visible,input:focus-visible,summary:focus-visible,a:focus-visible{outline:3px solid var(--focus);outline-offset:3px}
+button:focus-visible,input:focus-visible,select:focus-visible,summary:focus-visible,a:focus-visible{outline:3px solid var(--focus);outline-offset:3px}
 [hidden]{display:none!important}
 .shell{max-width:700px;margin:30px auto;padding:0 20px}
 .masthead{display:flex;align-items:center;gap:12px;margin:0 0 20px}
@@ -62,7 +62,7 @@ input[type=radio],input[type=checkbox]{accent-color:var(--teal);height:18px;widt
 .manual-choice .ssid{font-size:13px;font-weight:400}
 .field{margin-top:17px;min-width:0}
 .field>label{display:block;font-size:13px;font-weight:600;margin-bottom:6px}
-input:not([type=radio]):not([type=checkbox]):not([type=hidden]){width:100%;min-width:0;min-height:45px;border:1px solid #a8c1cc;border-radius:6px;background:#fff;color:var(--ink);padding:9px 11px;font-size:16px;line-height:1.4}
+input:not([type=radio]):not([type=checkbox]):not([type=hidden]),select{width:100%;min-width:0;min-height:45px;border:1px solid #a8c1cc;border-radius:6px;background:#fff;color:var(--ink);padding:9px 11px;font-size:16px;line-height:1.4}
 input::placeholder{color:#687e88;font-size:13px;opacity:1}
 input:disabled{background:#eef3f5!important;color:var(--muted)}
 .password-field{position:relative}
@@ -124,17 +124,18 @@ noscript{display:block;padding:20px;color:var(--error);background:var(--error-wa
         <p id="wifi-security-hint" class="hint">密码留空不会删除原有密码。</p>
       </section>
       <details>
-        <summary>高级设置<span class="summary-note">MQTT / 设备信息</span></summary>
+        <summary>高级设置<span class="summary-note">空调品牌 / MQTT / 设备信息</span></summary>
         <div class="advanced">
           <p class="hint">只配置 Wi-Fi 时，无需修改。所有空白项保留原有值。</p>
           <div class="field-grid">
+            <div class="field wide"><label for="brand-picker">空调品牌与码组</label><select id="brand-picker" disabled></select></div>
+            <div class="field wide" id="manual-brand-field" hidden><label for="brand">空调品牌代码</label><input id="brand" name="brand" type="text" pattern="[0-9a-fA-F]{2}" maxlength="2" autocomplete="off" autocapitalize="characters" spellcheck="false" aria-describedby="brand-hint" disabled><p class="hint" id="brand-hint">输入两位十六进制数，00–FF。</p></div>
             <div class="field wide"><label for="mqtt-host">MQTT 服务器</label><input id="mqtt-host" name="mqtt_host" type="text" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="主机名或 IPv4，不含 http://"></div>
             <div class="field"><label for="mqtt-port">MQTT 端口</label><input id="mqtt-port" name="mqtt_port" type="number" inputmode="numeric" min="1" max="65535" placeholder="1883"></div>
             <div class="field"><label for="mqtt-user">MQTT 用户名</label><input id="mqtt-user" name="mqtt_user" type="text" autocomplete="off" autocapitalize="none" spellcheck="false"></div>
             <div class="field wide"><label for="mqtt-pass">MQTT 密码</label><div class="password-field"><input id="mqtt-pass" name="mqtt_pass" type="password" autocomplete="new-password" spellcheck="false" placeholder="留空保留已保存密码" aria-describedby="mqtt-password-hint"><button type="button" id="mqtt-toggle" class="password-toggle" aria-label="显示 MQTT 密码" aria-controls="mqtt-pass" aria-pressed="false">显示</button></div><p id="mqtt-password-hint" class="hint">设备不会返回已保存的密码。</p></div>
             <div class="field"><label for="topic-prefix">主题前缀</label><input id="topic-prefix" name="topic_prefix" type="text" autocomplete="off" autocapitalize="none" spellcheck="false"></div>
             <div class="field"><label for="device-name">设备名称</label><input id="device-name" name="device_name" type="text" autocomplete="off" autocapitalize="none" spellcheck="false"></div>
-            <div class="field"><label for="brand">空调品牌代码</label><input id="brand" name="brand" type="text" pattern="[0-9a-fA-F]{2}" maxlength="2" autocomplete="off" autocapitalize="characters" spellcheck="false" aria-describedby="brand-hint"><p class="hint" id="brand-hint">两位十六进制数，00–FF。</p></div>
           </div>
         </div>
       </details>
@@ -153,8 +154,9 @@ noscript{display:block;padding:20px;color:var(--error);background:var(--error-wa
   'use strict';
   const $ = id => document.getElementById(id);
   const form = $('setup-form');
-  const dirty = new Set();
-  const state = {config: null, networks: [], selection: null, wifiTouched: false,
+  const dirty = new Map();
+  let revision = 0;
+  const state = {config: null, networks: [], selection: null,
     scanBusy: false, scanTimer: null, statusBusy: false, statusTimer: null,
     saving: false, accepted: false, uncertain: false, requestId: null,
     epoch: 0, localError: false, submitted: null};
@@ -224,9 +226,33 @@ noscript{display:block;padding:20px;color:var(--error);background:var(--error-wa
     } finally { clearTimeout(timer); }
   }
   async function json(url) { return JSON.parse(await request(url)); }
+  function edited(name) { dirty.set(name, ++revision); }
   form.addEventListener('input', event => {
-    if (event.target.name) dirty.add(event.target.name);
+    if (event.target.name && event.target.name !== 'network-choice') edited(event.target.name);
   });
+  function showBrandCode() {
+    const manual = $('brand-picker').value === 'custom';
+    $('manual-brand-field').hidden = !manual;
+    $('brand').disabled = !manual;
+  }
+  function loadBrands(config) {
+    const picker = $('brand-picker');
+    for (const group of config.brand_groups || []) {
+      for (let n = group.first; n <= group.last; ++n) {
+        const code = n.toString(16).toUpperCase().padStart(2, '0');
+        picker.add(new Option(group.name + ' · ' + code, code));
+      }
+    }
+    picker.add(new Option('自定义 / 手动输入', 'custom'));
+    picker.value = config.brand.toUpperCase();
+    if (picker.selectedIndex < 0) {
+      picker.value = 'custom';
+      $('brand').value = config.brand.toUpperCase();
+    }
+    picker.disabled = false;
+    showBrandCode();
+  }
+  $('brand-picker').addEventListener('change', () => { showBrandCode(); edited('brand'); });
   function securityHint() {
     const open = $('wifi-open').checked;
     $('wifi-pass').disabled = open;
@@ -238,7 +264,7 @@ noscript{display:block;padding:20px;color:var(--error);background:var(--error-wa
         : '未保存 Wi-Fi 密码。加密网络请填写密码。');
   }
   function chooseNetwork(network) {
-    state.wifiTouched = true;
+    edited('wifi_ssid'); edited('wifi_open');
     state.selection = network;
     $('wifi-ssid').value = network.ssid;
     $('manual-field').hidden = true;
@@ -286,7 +312,7 @@ noscript{display:block;padding:20px;color:var(--error);background:var(--error-wa
     $('networks').hidden = nodes.length === 0;
   }
   $('manual-choice').addEventListener('change', () => {
-    state.wifiTouched = true; state.selection = null;
+    edited('wifi_ssid'); edited('wifi_open'); state.selection = null;
     $('manual-field').hidden = false;
     $('manual-ssid').disabled = false;
     $('manual-ssid').required = true;
@@ -296,11 +322,12 @@ noscript{display:block;padding:20px;color:var(--error);background:var(--error-wa
     $('manual-ssid').focus();
   });
   $('manual-ssid').addEventListener('input', () => {
+    edited('wifi_ssid');
     $('wifi-ssid').value = $('manual-ssid').value;
     const length = new TextEncoder().encode($('manual-ssid').value).length;
     $('manual-ssid').setCustomValidity(length > 32 ? '网络名称最多为 32 字节，请缩短名称。' : '');
   });
-  $('wifi-open').addEventListener('change', () => { state.wifiTouched = true; securityHint(); });
+  $('wifi-open').addEventListener('change', securityHint);
   function passwordToggle(buttonId, inputId, name) {
     $(buttonId).addEventListener('click', () => {
       const show = $(inputId).type === 'password';
@@ -329,7 +356,8 @@ noscript{display:block;padding:20px;color:var(--error);background:var(--error-wa
         throw new Error('Invalid config');
       }
       state.config = config;
-      for (const name of ['mqtt_host', 'mqtt_port', 'mqtt_user', 'topic_prefix', 'device_name', 'brand']) {
+      loadBrands(config);
+      for (const name of ['mqtt_host', 'mqtt_port', 'mqtt_user', 'topic_prefix', 'device_name']) {
         if (!dirty.has(name)) form.elements.namedItem(name).value = config[name] == null ? '' : config[name];
       }
       savedHints();
@@ -371,6 +399,15 @@ noscript{display:block;padding:20px;color:var(--error);background:var(--error-wa
     }
   }
   $('refresh').addEventListener('click', () => scan(true));
+  function acknowledgeEdits(wifiSaved) {
+    const saved = state.submitted;
+    if (!saved) return;
+    if (saved.brand) state.config.brand = saved.brand;
+    // Keep edits made while this request was in flight. Wi-Fi commits after its probe.
+    for (const [name, version] of dirty) {
+      if (version <= saved.revision && (wifiSaved || !name.startsWith('wifi_'))) dirty.delete(name);
+    }
+  }
   function renderStatus(data, canComplete) {
     $('portal-state').textContent = data.portal_persistent
       ? '设置热点手动开启，关闭前保持可用'
@@ -383,6 +420,7 @@ noscript{display:block;padding:20px;color:var(--error);background:var(--error-wa
     // status can resolve it; a previous saved result is not evidence.
     if (state.requestId && data.request_id !== state.requestId) return;
     state.uncertain = false;
+    if (['testing', 'failed', 'saved'].includes(data.result)) acknowledgeEdits(data.result === 'saved');
     if (data.result === 'testing' || data.wifi_pending) {
       state.saving = true; state.accepted = true;
       notify(translated(data.message, '正在测试 Wi-Fi（最多约 20 秒），请保持连接设置热点。'), 'working');
@@ -429,11 +467,18 @@ noscript{display:block;padding:20px;color:var(--error);background:var(--error-wa
     if (!state.config || state.saving || !form.reportValidity()) return;
     const body = new URLSearchParams();
     for (const name of ['wifi_ssid', 'wifi_pass', 'mqtt_host', 'mqtt_port', 'mqtt_user', 'mqtt_pass', 'topic_prefix', 'device_name', 'brand']) {
-      body.set(name, name === 'wifi_pass' && $('wifi-open').checked ? '' : form.elements.namedItem(name).value);
+      if (!dirty.has(name) || (name === 'wifi_pass' && $('wifi-open').checked)) continue;
+      let value = form.elements.namedItem(name).value;
+      if (name === 'brand') {
+        const choice = $('brand-picker').value;
+        value = choice === 'custom' ? value.toUpperCase() : choice;
+        if (value === state.config.brand.toUpperCase()) continue;
+      }
+      if (value) body.set(name, value);
     }
     // Only an explicit network/open-checkbox action may clear a saved Wi-Fi password.
-    if (state.wifiTouched && $('wifi-open').checked) body.set('wifi_open', '1');
-    state.submitted = {ssid: body.get('wifi_ssid'), open: body.has('wifi_open'),
+    if (dirty.has('wifi_open') && $('wifi-open').checked) body.set('wifi_open', '1');
+    state.submitted = {revision, brand: body.get('brand'), ssid: body.get('wifi_ssid'), open: body.has('wifi_open'),
       wifiPassword: !!body.get('wifi_pass'), mqttPassword: !!body.get('mqtt_pass')};
     state.requestId = Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 14);
     body.set('request_id', state.requestId);
@@ -443,6 +488,7 @@ noscript{display:block;padding:20px;color:var(--error);background:var(--error-wa
     try {
       await request('/save', {method: 'POST', headers: {'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8'}, body: body.toString()});
       state.accepted = true;
+      acknowledgeEdits(false);
       notify('请求已接收，正在确认连接与保存结果…', 'working');
       pollStatus();
     } catch (error) {

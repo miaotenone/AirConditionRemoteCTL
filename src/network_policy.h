@@ -37,6 +37,7 @@ class NetworkMailbox {
     bool local() const;
     void set_local(bool local);
     void invalidate();
+    void invalidate_commands();
     bool command(const char* text, size_t length, uint32_t generation);
     bool take_command(NetworkCommand& command);
     bool state(const char* json);
@@ -47,6 +48,7 @@ class NetworkMailbox {
     void environment_result(const NetworkPayload& payload, bool sent);
     bool event(const char* json);
     bool take_event(NetworkPayload& payload);
+    bool event_current(const NetworkPayload& payload) const;
     void event_result(const NetworkPayload& payload, bool sent);
 
   private:

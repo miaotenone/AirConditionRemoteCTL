@@ -17,4 +17,4 @@
 //: Human tag for the design generation this build implements (the design docs
 //: speak in v1.1 / v1.2). Bump it when the behaviour changes, so a banner read
 //: off the serial port is enough to place the build.
-#define FW_TAG "v1.2"
+#define FW_TAG "v1.8"

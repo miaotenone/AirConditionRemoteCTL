@@ -10,24 +10,35 @@ static void require(bool value, const char* message) {
     }
 }
 int main() {
-    bool local = true;
-    require(state_store_load_local(local) && !local, "fresh device defaults to remote");
-    require(state_store_save_local(true), "takeover persisted successfully");
-    local = false;
-    require(state_store_load_local(local) && local, "ordinary reboot retains local ownership");
+    ControlOwnership owner = ControlOwnership::local;
+    require(state_store_load_ownership(owner) && owner == ControlOwnership::remote,
+            "fresh device defaults to remote");
+    nvs_data["ctl_local"] = {0};
+    require(state_store_load_ownership(owner) && owner == ControlOwnership::remote,
+            "legacy zero retains remote ownership");
+    nvs_data["ctl_local"] = {1};
+    require(state_store_load_ownership(owner) && owner == ControlOwnership::local,
+            "legacy one retains local ownership without a handback request");
+    require(state_store_save_ownership(ControlOwnership::local_pending) &&
+                nvs_data["ctl_local"] == std::vector<uint8_t>{2},
+            "the handback request and local ownership share one NVS byte");
+    require(state_store_load_ownership(owner) && owner == ControlOwnership::local_pending,
+            "reboot restores local ownership and its handback request together");
     nvs_read_ok = false;
-    require(!state_store_load_local(local), "key read failure cannot silently enable remote");
+    require(!state_store_load_ownership(owner), "key read failure cannot silently enable remote");
     nvs_read_ok = true;
     nvs_data["ctl_local"] = {1, 0};
-    require(!state_store_load_local(local), "wrong ownership key type is rejected");
+    require(!state_store_load_ownership(owner), "wrong ownership key type is rejected");
+    nvs_data["ctl_local"] = {3};
+    require(!state_store_load_ownership(owner), "invalid ownership encoding is rejected");
     nvs_data["ctl_local"] = {2};
-    require(!state_store_load_local(local), "invalid ownership encoding is rejected");
-    nvs_data["ctl_local"] = {1};
     nvs_write_ok = false;
-    require(!state_store_save_local(false), "failed resume write is not acknowledged");
-    require(state_store_load_local(local) && local, "failed resume retains persisted local");
+    require(!state_store_save_ownership(ControlOwnership::remote), "failed handback is reported");
+    require(state_store_load_ownership(owner) && owner == ControlOwnership::local_pending,
+            "failed handback retains the durable request");
     nvs_open_ok = false;
-    require(!state_store_load_local(local) && !state_store_save_local(false),
+    require(!state_store_load_ownership(owner) &&
+                !state_store_save_ownership(ControlOwnership::local),
             "open failures surfaced");
     nvs_open_ok = nvs_write_ok = true;
     AcState state{1, 4, 29, 3}, loaded;

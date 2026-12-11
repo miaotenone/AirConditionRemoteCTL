@@ -34,6 +34,8 @@ struct DisplayInfo {
     const char* boot_reason = "?"; // static reset-reason label
     uint32_t snapshot_ms = 0;
     bool local_control = false;
+    bool remote_pending = false;    // Local ownership until the service can take over.
+    bool ownership_unknown = false; // The stored mode could not be read at startup.
     bool portal_active = false, portal_starting = false;
     bool portal_persistent = false;
     unsigned portal_seconds = 0;
@@ -44,6 +46,8 @@ struct DisplayInfo {
     const char* mqtt_host = "";
     uint16_t mqtt_port = 0;
     int mqtt_last_error = 0; // most recent nonzero PubSubClient state; zero if none
+    uint8_t brand = BRAND_MIDEA1;
+    bool brand_pending = false;
 };
 
 // Strings are borrowed: keep them valid until the next display_show_info().
@@ -53,10 +57,12 @@ void display_show_info(const DisplayInfo& info);
 void display_tick();
 
 // UI-only events. Ignored while a boot/config/self-test screen owns the OLED.
+bool display_handles_long_arrows();
 void display_navigate(UiEvent event);
 UiAction display_take_action(AcState& requested);
+// Read immediately after taking save_brand. The expected byte is captured on editor entry.
+void display_brand_choice(uint8_t& expected, uint8_t& desired);
 void display_request_factory_confirmation();
-void display_request_ap_info();
 
 // Convenience screen for the current AC + connection state (no sensor data).
 void display_show_ac(const AcState& s, const char* net_state, const char* ip);

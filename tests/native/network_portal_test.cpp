@@ -1,10 +1,14 @@
 #include "web_config.h"
 #include "serial_console.h"
+#include "net_mqtt.h"
+#include <PubSubClient.h>
+#include <freertos/task.h>
 #include <WiFiManager.h>
 #include <Preferences.h>
 #include <esp_wifi.h>
 #include <ArduinoJson.h>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 static int failures = 0;
@@ -12,7 +16,117 @@ static void expect(const char* name, bool ok) {
     std::printf("%s %s\n", ok ? "PASS" : "FAIL", name);
     if (!ok) ++failures;
 }
-void net_request_portal(bool) {}
+static uint32_t command_generation = 0;
+static unsigned accepted_commands = 0;
+static bool take_config_commit() {
+    AppConfig cfg;
+    NetworkSnapshot snapshot;
+    return net_take_config(cfg, snapshot);
+}
+static void receive_command(const char*, size_t, uint32_t generation) {
+    command_generation = generation;
+    if (net_command_current(generation)) ++accepted_commands;
+}
+
+static void commit_handoff_tests(AppConfig& cfg) {
+    auto& mqtt = *PubSubClient::instance;
+    auto event_count = [&](unsigned previous_temp) {
+        unsigned count = 0;
+        for (const auto& msg : mqtt.published) {
+            if (msg.topic != "ac/event") continue;
+            StaticJsonDocument<512> doc;
+            if (!deserializeJson(doc, msg.payload) && doc["type"] == "failsafe_off" &&
+                doc["prev"]["temp"].as<unsigned>() == previous_temp)
+                ++count;
+        }
+        return count;
+    };
+    char cmd[] = "ac/cmd";
+    byte payload[] = "{\"power\":1}";
+    auto send_command = [&]() { mqtt.callback(cmd, payload, sizeof(payload) - 1); };
+    unsigned tick = 0, disconnect_checks = 0;
+    AcState previous;
+    NetworkSnapshot snapshot;
+    WiFi.status_value = WL_CONNECTED;
+    net_set_command_handler(receive_command);
+    net_begin(cfg);
+    net_request_portal(true);
+    test_worker_tick = [&]() {
+        auto& server = *WiFiManager::instance->server;
+        ++tick;
+        if (tick == 1) {
+            expect("queue failsafe report before OLED edit",
+                   !net_publish_event(cfg, "failsafe_off", previous));
+        } else if (tick == 2) {
+            expect("broker has report while main has yet to take its acknowledgment",
+                   event_count(24) == 1);
+            expect("OLED edit admitted", net_request_brand(0x10, 0x20));
+        } else if (tick == 3) {
+            bool saved = false;
+            expect("OLED brand committed", net_take_brand_result(saved) && saved &&
+                                               net_take_config(cfg, snapshot) && cfg.brand == 0x20);
+            expect("OLED edit preserves the unconsumed send acknowledgment",
+                   net_publish_event(cfg, "failsafe_off", previous));
+        } else if (tick == 4) {
+            expect("OLED edit does not publish the acknowledged report twice",
+                   event_count(24) == 1);
+            previous.temp = 23;
+            expect("queue a second report before HTTP save",
+                   !net_publish_event(cfg, "failsafe_off", previous));
+            send_command();
+            net_loop();
+            expect("command executable under previous brand",
+                   accepted_commands == 1 && net_command_current(command_generation));
+            send_command(); // still queued when /save completes
+            server.request("/save", {{"brand", "00"}});
+            expect(
+                "successful HTTP response already exposes saved brand and revokes popped command",
+                server.response_code == 200 && net_take_config(cfg, snapshot) && cfg.brand == 0 &&
+                    !net_command_current(command_generation));
+            mqtt.allow_publish = [&](const Published& msg) {
+                if (msg.topic == "ac/status" && msg.payload == "{\"online\":false}") {
+                    ++disconnect_checks;
+                    net_loop(); // main can run while the worker publishes offline on the old socket
+                    send_command();
+                    net_loop();
+                    expect("old queued and in-flight commands cannot execute during teardown",
+                           accepted_commands == 1);
+                }
+                return true;
+            };
+        } else if (tick == 5) {
+            mqtt.allow_publish = nullptr;
+            expect("old socket teardown exercised", disconnect_checks == 1);
+            expect("report queued before HTTP brand change publishes on new session",
+                   event_count(23) == 1);
+            server.request("/save", {{"brand", "30"}});
+        } else if (tick == 6) {
+            expect("second HTTP brand change also preserves the unconsumed acknowledgment",
+                   net_publish_event(cfg, "failsafe_off", previous));
+            expect("each original report produces exactly one broker publication",
+                   event_count(24) == 1 && event_count(23) == 1);
+            net_take_config(cfg, snapshot);
+            send_command();
+            net_loop();
+            expect("new socket accepts new commands", net_command_current(command_generation));
+            net_publish_event(cfg, "failsafe_off", previous);
+            Serial.input = "set prefix other\n";
+            expect("serial save also fences commands before returning success",
+                   serial_console_poll(cfg) && net_take_config(cfg, snapshot) &&
+                       cfg.topic_prefix == "other" && !net_command_current(command_generation));
+        } else {
+            bool old_report = false;
+            for (const auto& message : mqtt.published)
+                if (message.topic == "other/event") old_report = true;
+            expect("changing the service endpoint retires pending old-service events", !old_report);
+            throw StopWorker{};
+        }
+    };
+    try {
+        test_worker(test_worker_arg);
+    } catch (const StopWorker&) {
+    }
+}
 
 static StaticJsonDocument<8192> api(FakeWebServer& server, const char* path,
                                     std::map<std::string, std::string> values = {}) {
@@ -110,6 +224,10 @@ int main(int argc, char** argv) {
     cfg.wifi_pass = "private-wifi-password";
     cfg.mqtt_host = "old-broker";
     cfg.mqtt_pass = "private-mqtt-password";
+    if (argc > 1 && std::strcmp(argv[1], "--commit-handoff") == 0) {
+        commit_handoff_tests(cfg);
+        return failures ? 1 : 0;
+    }
     config_store_save(cfg);
     web_config_begin(cfg);
     if (argc > 1) {
@@ -146,6 +264,13 @@ int main(int argc, char** argv) {
                strlen(status["brand"].as<const char*>()) == 2 && !status.containsKey("wifi_pass") &&
                !status.containsKey("mqtt_pass") &&
                server.response.find("private-") == std::string::npos);
+    const auto groups = status["brand_groups"].as<JsonArrayConst>();
+    expect("config lists all brand groups with inclusive code ranges for the portal",
+           groups.size() == 12 && groups[0]["name"] == "格力" && groups[0]["first"].is<int>() &&
+               groups[0]["first"] == 0 && groups[0]["last"] == 3 && groups[1]["name"] == "美的" &&
+               groups[1]["first"] == 0x10 && groups[1]["last"] == 0x12 &&
+               groups[11]["name"] == "三菱" && groups[11]["first"] == 0xb0 &&
+               groups[11]["last"] == 0xb0);
     status = api(server, "/api/status");
     expect("manual AP status distinguishes indefinite lifetime and idle result",
            status["portal_persistent"].as<bool>() && status["seconds"].as<unsigned>() == 0 &&
@@ -153,10 +278,32 @@ int main(int argc, char** argv) {
     server.request("/save", {{"mqtt_port", "65536"}, {"mqtt_host", "typo-broker"}});
     expect("invalid form receives explicit HTTP error", server.response_code == 400);
     expect("invalid form cannot partially commit",
-           cfg.mqtt_host == "old-broker" && !web_config_take_commit());
+           cfg.mqtt_host == "old-broker" && !take_config_commit());
     server.request("/save", {{"mqtt_host", std::string("broker\0hidden", 13)}});
     expect("embedded NUL cannot be silently truncated into a valid host",
            server.response_code == 400 && cfg.mqtt_host == "old-broker");
+    for (const char* code : {"00", "12", "FF"}) {
+        server.request("/save", {{"brand", code}});
+        AppConfig persisted;
+        expect("brand-only POST persists through the config store and preserves other settings",
+               server.response_code == 200 && config_store_load(persisted) &&
+                   persisted.brand == std::strtoul(code, nullptr, 16) &&
+                   persisted.wifi_ssid == "known-good" &&
+                   persisted.wifi_pass == "private-wifi-password" &&
+                   persisted.mqtt_host == "old-broker" &&
+                   persisted.mqtt_pass == "private-mqtt-password");
+        status = api(server, "/api/config");
+        expect("brand GET returns the saved two-digit code", status["brand"] == code);
+    }
+    expect("OLED changes the brand after the page reads its config",
+           config_commit_brand(cfg, 0xff, 0xb0));
+    server.request("/save", {{"device_name", "living-room"}});
+    AppConfig renamed;
+    expect("portal rename preserves the newer OLED brand in storage",
+           server.response_code == 200 && config_store_load(renamed) && renamed.brand == 0xb0 &&
+               renamed.device_name == "living-room");
+    status = api(server, "/api/config");
+    expect("refreshed portal reads the newer OLED brand", status["brand"] == "B0");
     server.request("/save", {{"mqtt_host", "new-broker"},
                              {"mqtt_pass", ""},
                              {"brand", "20"},
@@ -166,7 +313,7 @@ int main(int argc, char** argv) {
     expect("omitted WiFi and blank passwords survive portal save",
            cfg.wifi_ssid == "known-good" && cfg.wifi_pass == "private-wifi-password" &&
                cfg.mqtt_pass == "private-mqtt-password");
-    expect("commit indication is one-shot", web_config_take_commit() && !web_config_take_commit());
+    expect("commit indication is one-shot", take_config_commit() && !take_config_commit());
     status = api(server, "/api/status");
     expect("MQTT-only settings report saved without claiming WiFi connected",
            status["result"] == "saved" && !status["wifi_connected"].as<bool>());
@@ -226,6 +373,9 @@ int main(int argc, char** argv) {
     status = api(server, "/api/status");
     expect("candidate test identifies the accepted request while pending",
            status["request_id"] == "candidate-2");
+    expect("worker saves a brand while WiFi credentials await verification",
+           config_commit_brand(cfg, 0x20, 0x30) && config_store_load(loaded) &&
+               loaded.brand == 0x30 && loaded.wifi_ssid == "known-good");
     WiFi.emit(ARDUINO_EVENT_WIFI_STA_CONNECTED, "replacement");
     WiFi.emit(ARDUINO_EVENT_WIFI_STA_GOT_IP);
     web_config_loop();
@@ -248,7 +398,10 @@ int main(int argc, char** argv) {
     web_config_loop();
     expect("tested WiFi commits and reports snapshot",
            cfg.wifi_ssid == "replacement" && cfg.wifi_pass == "replacement-password" &&
-               web_config_take_commit());
+               take_config_commit());
+    expect("promoting WiFi credentials keeps the brand saved during the probe",
+           config_store_load(loaded) && loaded.wifi_ssid == "replacement" && loaded.brand == 0x30 &&
+               cfg.brand == 0x30);
     status = api(server, "/api/status");
     expect("status reports saved only after fresh association and persistence",
            status["result"] == "saved" && status["wifi_connected"].as<bool>() &&
@@ -335,7 +488,7 @@ int main(int argc, char** argv) {
     for (int i = 0; i < 4; ++i)
         serial_console_poll(cfg);
     expect("serial invalid values never silently apply",
-           cfg.mqtt_port == 1883 && cfg.brand == 0x20 &&
+           cfg.mqtt_port == 1883 && cfg.brand == 0x30 &&
                Serial.output.find("port must") != std::string::npos &&
                Serial.output.find("Brand must") != std::string::npos);
     expect("serial show masks both stored passwords",

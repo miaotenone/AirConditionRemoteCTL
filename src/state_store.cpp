@@ -39,7 +39,7 @@ bool state_store_save(const AcState& state) {
     return saved;
 }
 
-bool state_store_load_local(bool& local) {
+bool state_store_load_ownership(ControlOwnership& owner) {
     // Preferences getters collapse read/type errors into the supplied default.
     // Only a genuinely absent key may mean factory-default REMOTE.
     nvs_handle_t handle;
@@ -47,15 +47,20 @@ bool state_store_load_local(bool& local) {
     uint8_t value = 0;
     const auto result = nvs_get_u8(handle, KEY_LOCAL, &value);
     nvs_close(handle);
-    if (result != ESP_ERR_NVS_NOT_FOUND && (result != ESP_OK || value > 1)) return false;
-    local = result == ESP_OK && value == 1;
+    if (result == ESP_ERR_NVS_NOT_FOUND) {
+        owner = ControlOwnership::remote;
+        return true;
+    }
+    if (result != ESP_OK || value > static_cast<uint8_t>(ControlOwnership::local_pending))
+        return false;
+    owner = static_cast<ControlOwnership>(value);
     return true;
 }
 
-bool state_store_save_local(bool local) {
+bool state_store_save_ownership(ControlOwnership owner) {
     Preferences prefs;
     if (!prefs.begin(NVS_NAMESPACE, false)) return false;
-    const bool saved = prefs.putBool(KEY_LOCAL, local) == 1;
+    const bool saved = prefs.putUChar(KEY_LOCAL, static_cast<uint8_t>(owner)) == 1;
     prefs.end();
     return saved;
 }

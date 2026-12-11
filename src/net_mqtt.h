@@ -27,6 +27,12 @@ void net_set_local_control(bool local);
 void net_request_portal(bool open);
 void net_request_reconnect();
 void net_request_factory_reset();
+// Main submits one compare-and-save at a time, including while offline. Admission
+// reserves the slot until its result is taken. Consume the committed config via net_take_config.
+bool net_request_brand(uint8_t expected, uint8_t desired);
+bool net_take_brand_result(bool& saved);
+// Worker only. Publish the durable settings and revoke stale commands before acknowledging a save.
+void net_config_committed(const NetworkSettings& settings);
 // A committed configuration and its current connection state come from the same instant.
 bool net_take_config(AppConfig& cfg, NetworkSnapshot& snapshot);
 bool net_connected();

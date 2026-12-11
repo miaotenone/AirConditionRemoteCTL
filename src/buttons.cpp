@@ -43,12 +43,15 @@ void buttons_loop() {
         }
         return;
     }
+    const bool long_arrows = display_handles_long_arrows();
     for (unsigned i = 0; i < 3; ++i) {
-        ButtonPress event = s_buttons[i].sample(pressed[i], now, i == 1);
+        ButtonPress event = s_buttons[i].sample(pressed[i], now, i == 1 || long_arrows);
         if (event == ButtonPress::none) continue;
         if (i == 1)
             display_navigate(event == ButtonPress::long_press ? UiEvent::ok_long
                                                               : UiEvent::ok_short);
+        else if (event == ButtonPress::long_press)
+            display_navigate(i == 0 ? UiEvent::left_long : UiEvent::right_long);
         else
             display_navigate(i == 0 ? UiEvent::left : UiEvent::right);
     }

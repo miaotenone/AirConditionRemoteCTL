@@ -20,10 +20,12 @@ bool state_store_load(AcState& state);
 // Atomically remember the four fields; false means persistence failed.
 bool state_store_save(const AcState& state);
 
-// Missing ownership key means REMOTE. An NVS open failure is reported separately
-// so the caller can remain local rather than silently handing control away.
-bool state_store_load_local(bool& local);
-bool state_store_save_local(bool local);
+// The original ctl_local byte used 0/1. Store the deferred handback in that
+// same byte so a reboot sees ownership and intent from one committed write.
+enum class ControlOwnership : uint8_t { remote = 0, local = 1, local_pending = 2 };
+// A missing key means remote. Read errors and unknown values leave owner untouched.
+bool state_store_load_ownership(ControlOwnership& owner);
+bool state_store_save_ownership(ControlOwnership owner);
 
 // Forget the remembered state (factory reset of the app settings).
 void state_store_clear();

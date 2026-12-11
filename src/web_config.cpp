@@ -15,13 +15,14 @@
 #include "wifi_policy.h"
 #include "wifi_scan.h"
 #include "portal_page.h"
+#include "ir_brands.h"
 
 namespace {
 AppConfig* s_cfg = nullptr; // worker-owned, lives for the entire runtime
 std::unique_ptr<WiFiManager> s_wm;
 PortalClock s_clock;
 NetworkSettings s_candidate;
-bool s_pendingWifi = false, s_committed = false, s_closeRequested = false;
+bool s_pendingWifi = false, s_closeRequested = false;
 bool s_persistent = false;
 uint32_t s_wifiStarted = 0;
 char s_notice[48] = "";
@@ -107,7 +108,10 @@ void send_json(const JsonDocument& doc) {
 
 void config_request() {
     if (!s_cfg) return;
-    StaticJsonDocument<1536> doc;
+    // The copied SSID, host, user, topic, device name and brand fit in 320 bytes.
+    StaticJsonDocument<JSON_OBJECT_SIZE(10) + JSON_ARRAY_SIZE(ir_brand_group_count) +
+                       ir_brand_group_count * JSON_OBJECT_SIZE(3) + 320>
+        doc;
     char brand[3];
     snprintf(brand, sizeof(brand), "%02X", unsigned(s_cfg->brand));
     doc["wifi_ssid"] = s_cfg->wifi_ssid;
@@ -119,6 +123,13 @@ void config_request() {
     doc["topic_prefix"] = s_cfg->topic_prefix;
     doc["device_name"] = s_cfg->device_name;
     doc["brand"] = brand;
+    auto groups = doc.createNestedArray("brand_groups");
+    for (const auto& group : ir_brand_groups) {
+        auto entry = groups.createNestedObject();
+        entry["name"] = group.name;
+        entry["first"] = group.first;
+        entry["last"] = group.last;
+    }
     send_json(doc);
 }
 
@@ -270,6 +281,16 @@ void resume_committed_wifi() {
     char error[48];
     if (s_cfg && config_network_settings(*s_cfg, settings, error)) join(settings);
 }
+
+bool commit_verified_wifi(char (&error)[48]) {
+    // The probe verifies just these credentials. Other settings may have been
+    // saved on the worker while association/DHCP was pending.
+    NetworkSettings latest;
+    if (!config_network_settings(*s_cfg, latest, error)) return false;
+    strcpy(latest.wifi_ssid, s_candidate.wifi_ssid);
+    strcpy(latest.wifi_pass, s_candidate.wifi_pass);
+    return config_commit_network_settings(*s_cfg, latest, true, error, net_config_committed);
+}
 } // namespace
 
 bool reset_button_hold_detected() {
@@ -302,7 +323,7 @@ void web_config_begin(AppConfig& cfg) {
     }
     finish_probe();
     s_cfg = &cfg;
-    s_pendingWifi = s_committed = s_closeRequested = false;
+    s_pendingWifi = s_closeRequested = false;
     s_notice[0] = '\0';
     s_result = "idle";
     s_requestId[0] = '\0';
@@ -376,12 +397,11 @@ bool web_config_apply(const NetworkConfigPatch& patch, char (&error)[48]) {
         notice(error);
         return false;
     }
-    if (!config_commit_network_settings(*s_cfg, staged, false, error)) {
+    if (!config_commit_network_settings(*s_cfg, staged, false, error, net_config_committed)) {
         s_result = "error";
         notice(error);
         return false;
     }
-    s_committed = true;
     bool new_wifi = strcmp(staged.wifi_ssid, s_cfg->wifi_ssid.c_str()) != 0 ||
                     strcmp(staged.wifi_pass, s_cfg->wifi_pass.c_str()) != 0;
     if (new_wifi) {
@@ -433,11 +453,10 @@ void web_config_loop() {
             if (strcmp(ssid, s_candidate.wifi_ssid) == 0 &&
                 strcmp(pass, s_candidate.wifi_pass) == 0) {
                 char error[48];
-                bool saved = config_commit_network_settings(*s_cfg, s_candidate, true, error);
+                bool saved = commit_verified_wifi(error);
                 s_pendingWifi = false;
                 finish_probe();
                 if (saved) {
-                    s_committed = true;
                     notice("WiFi tested and saved");
                     s_result = "saved";
                 } else {
@@ -483,12 +502,6 @@ unsigned web_config_seconds() {
 const char* web_config_notice() {
     return s_notice;
 }
-bool web_config_take_commit() {
-    bool committed = s_committed;
-    s_committed = false;
-    return committed;
-}
-
 bool web_config_reset() {
     if (s_wm && web_config_active()) web_config_close();
     s_pendingWifi = false;
