@@ -1,0 +1,55 @@
+<svg xmlns="http://www.w3.org/2000/svg" xml:lang="zh-CN" width="930" height="262" viewBox="0 0 930 262" role="img" aria-labelledby="title desc">
+  <title id="title">空调红外网关系统示意图</title>
+  <desc id="desc">外部服务通过 MQTT 向 ESP32 下发命令，并接收网关上报。ESP32 接收三键操作和 DHT11 温湿度读数，向 OLED 输出显示内容，通过 UART 向红外模块下发指令。红外信号只从模块发往空调。</desc>
+  <defs>
+    <marker id="arrow" markerUnits="userSpaceOnUse" markerWidth="10" markerHeight="12" refX="9" refY="6" orient="auto-start-reverse">
+      <path d="M0 0 10 6 0 12Z" fill="#38596b"/>
+    </marker>
+  </defs>
+
+  <rect x="1" y="1" width="928" height="260" rx="12" fill="#f5f8f9" stroke="#b7c7ce"/>
+  <g fill="none" stroke="#38596b" stroke-width="2.5" stroke-linejoin="round" marker-end="url(#arrow)">
+    <path id="mqtt" d="M200 70 H326" marker-start="url(#arrow)"/>
+    <path id="uart" d="M512 70 H591"/>
+    <path id="infrared" d="M742 70 H831"/>
+    <path id="buttons" d="M202 169 V139 H371 V111"/>
+    <path id="sensor" d="M420 169 V111"/>
+    <path id="display" d="M469 108 V139 H638 V167"/>
+  </g>
+
+  <g fill="#ffffff" stroke="#93aab5" stroke-width="1.5">
+    <rect x="20" y="32" width="178" height="76" rx="9"/>
+    <rect x="328" y="32" width="184" height="76" rx="9" fill="#15545a" stroke="#15545a"/>
+    <rect x="594" y="32" width="148" height="76" rx="9"/>
+    <rect x="834" y="32" width="76" height="76" rx="9"/>
+    <rect x="111" y="170" width="182" height="72" rx="9"/>
+    <rect x="329" y="170" width="182" height="72" rx="9"/>
+    <rect x="547" y="170" width="182" height="72" rx="9"/>
+  </g>
+
+  <g font-family="'Microsoft YaHei', 'PingFang SC', 'Noto Sans CJK SC', sans-serif" text-anchor="middle">
+    <g fill="#172f3b" font-size="22" font-weight="bold">
+      <text x="109" y="64">外部服务</text>
+      <text x="420" y="64" fill="#ffffff">ESP32</text>
+      <text x="668" y="64">红外模块</text>
+      <text x="872" y="78">空调</text>
+      <text x="202" y="201">本地三键</text>
+      <text x="420" y="201">DHT11</text>
+      <text x="638" y="201">OLED</text>
+    </g>
+    <g fill="#38596b" font-size="17">
+      <text x="109" y="91">定时与温控策略</text>
+      <text x="420" y="91" fill="#ffffff">保存设定 · 生成指令</text>
+      <text x="668" y="91">接收串口指令</text>
+      <text x="202" y="227">LEFT · OK · RIGHT</text>
+      <text x="420" y="227">室内温湿度</text>
+      <text x="638" y="227">设定与连接状态</text>
+      <text x="263" y="94">命令与上报</text>
+    </g>
+    <g fill="#294b5c" font-size="17" font-weight="bold">
+      <text x="263" y="60">MQTT</text>
+      <text x="553" y="60">UART</text>
+      <text x="788" y="60">单向红外</text>
+    </g>
+  </g>
+</svg>
