@@ -30,7 +30,8 @@ python -m platformio run -e esp32dev -t upload --upload-port "<目标板串口>"
 
 1. 首次没有 Wi-Fi 配置时，网关自动开热点。在 OLED 首页长按 `OK`，选「网络设置 → 热点信息」。用手机按屏幕所示名称、密码和地址打开配网页。热点已关闭时可选「开启热点」。
 2. 选择自己的 **2.4 GHz Wi-Fi** 并输入该网络的密码，在高级设置中填写 MQTT 服务器、认证信息和主题前缀。等网页显示最终结果。新 Wi-Fi 试连失败时，网关保留原 Wi-Fi 凭据。手动开启的热点用完后在「网络设置」中关闭。
-3. 在首页「调试」中依次查看 Wi-Fi、MQTT 和服务心跳。用 MQTT 客户端订阅 `<主题前缀>/status`、`<主题前缀>/state` 和 `<主题前缀>/env`，等待新上报即可核对连接、网关设定和温湿度。[服务端接入](docs/rpi-feishu-interface-spec.md)
+3. 在首页「调试」中确认 Wi-Fi 和 MQTT 已连。使用飞书时，在服务主机启动 Python 服务，双方使用同一个 broker 和主题前缀，然后回到「调试」查看服务心跳。[飞书服务安装](https://github.com/miaotenone/AirConditionRemoteServer#首次安装)
+4. 用 MQTT 客户端订阅 `<主题前缀>/status`、`<主题前缀>/state` 和 `<主题前缀>/env`，等待新上报即可核对连接、网关设定和温湿度。[MQTT 接口](docs/rpi-feishu-interface-spec.md)
 
 未接三键时，可用所刷固件的 `WIFI_PORTAL_AP_NAME` 和 `WIFI_PORTAL_AP_PASS` 连接首次配网热点，在手机 Wi-Fi 详情中查看网关地址。[热点配置](src/config.h)
 
