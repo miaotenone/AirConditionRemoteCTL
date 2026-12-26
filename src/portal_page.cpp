@@ -34,7 +34,9 @@ button:focus-visible,input:focus-visible,select:focus-visible,summary:focus-visi
 h1{font-size:27px;line-height:1.35;letter-spacing:.015em;margin:0 0 9px;font-weight:700}
 p{margin:0}
 .intro p{color:var(--muted);font-size:14px}
-#connection-state{margin-top:12px;color:var(--teal);font-size:13px;overflow-wrap:anywhere}
+#connection-state,#mqtt-state{color:var(--teal);font-size:13px;overflow-wrap:anywhere}
+#connection-state{margin-top:12px}
+#mqtt-state{color:var(--muted)}
 .section{padding:0 26px 22px}
 .section-title{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:9px}
 h2,legend{font-size:16px;font-weight:700;margin:0;padding:0}
@@ -77,6 +79,9 @@ summary{padding:17px 26px;cursor:pointer;font-size:14px;font-weight:600;color:va
 .advanced>p{margin-top:2px}
 .field-grid{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:0 18px}
 .wide{grid-column:1/-1}
+.backup-row{display:flex;gap:8px}
+.backup-row input{flex:1}
+#mqtt-add{margin:12px 0 6px}
 .actions{padding:20px 26px 23px}
 #save-message{font-size:13px;overflow-wrap:anywhere;min-height:43px;border-left:3px solid #a8c6d0;padding:1px 0 1px 11px;margin-bottom:15px}
 #save-message[data-tone=error]{border-color:var(--error);color:var(--error)}
@@ -105,6 +110,7 @@ noscript{display:block;padding:20px;color:var(--error);background:var(--error-wa
       <h1>连接家庭 Wi-Fi</h1>
       <p>选择家庭网络，建议使用 2.4 GHz Wi-Fi。</p>
       <p id="connection-state" role="status">正在读取设备连接状态…</p>
+      <p id="mqtt-state" role="status"></p>
     </div>
     <noscript>请在浏览器中开启 JavaScript，再重新打开本页。所有设置均在设备本地处理。</noscript>
     <form id="setup-form" method="post" action="/save">
@@ -126,11 +132,26 @@ noscript{display:block;padding:20px;color:var(--error);background:var(--error-wa
       <details>
         <summary>高级设置<span class="summary-note">空调品牌 / MQTT / 设备信息</span></summary>
         <div class="advanced">
-          <p class="hint">只配置 Wi-Fi 时，无需修改。所有空白项保留原有值。</p>
+          <p class="hint">只改 MQTT 时，无需重选 Wi-Fi 或重填密码。</p>
           <div class="field-grid">
             <div class="field wide"><label for="brand-picker">空调品牌与码组</label><select id="brand-picker" disabled></select></div>
             <div class="field wide" id="manual-brand-field" hidden><label for="brand">空调品牌代码</label><input id="brand" name="brand" type="text" pattern="[0-9a-fA-F]{2}" maxlength="2" autocomplete="off" autocapitalize="characters" spellcheck="false" aria-describedby="brand-hint" disabled><p class="hint" id="brand-hint">输入两位十六进制数，00–FF。</p></div>
-            <div class="field wide"><label for="mqtt-host">MQTT 服务器</label><input id="mqtt-host" name="mqtt_host" type="text" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="主机名或 IPv4，不含 http://"></div>
+            <div class="field wide">
+              <label for="mqtt-host">MQTT 服务器</label>
+              <input id="mqtt-host" name="mqtt_host" type="text" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="主地址，如 192.168.1.27" aria-describedby="mqtt-host-hint" disabled>
+              <div id="mqtt-backups"></div>
+              <template id="mqtt-backup">
+                <div class="field">
+                  <label></label>
+                  <div class="backup-row">
+                    <input type="text" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="主机名或 IPv4，可带端口" aria-describedby="mqtt-host-hint">
+                    <button type="button" class="quiet-button">移除</button>
+                  </div>
+                </div>
+              </template>
+              <button type="button" id="mqtt-add" class="quiet-button" disabled>添加备用地址</button>
+              <p class="hint" id="mqtt-host-hint">最多 3 个备用地址。连续两次连接失败后按顺序切换。每行填一个地址，端口可单独指定，如 broker.lan:1884。</p>
+            </div>
             <div class="field"><label for="mqtt-port">MQTT 端口</label><input id="mqtt-port" name="mqtt_port" type="number" inputmode="numeric" min="1" max="65535" placeholder="1883"></div>
             <div class="field"><label for="mqtt-user">MQTT 用户名</label><input id="mqtt-user" name="mqtt_user" type="text" autocomplete="off" autocapitalize="none" spellcheck="false"></div>
             <div class="field wide"><label for="mqtt-pass">MQTT 密码</label><div class="password-field"><input id="mqtt-pass" name="mqtt_pass" type="password" autocomplete="new-password" spellcheck="false" placeholder="留空保留已保存密码" aria-describedby="mqtt-password-hint"><button type="button" id="mqtt-toggle" class="password-toggle" aria-label="显示 MQTT 密码" aria-controls="mqtt-pass" aria-pressed="false">显示</button></div><p id="mqtt-password-hint" class="hint">设备不会返回已保存的密码。</p></div>
@@ -181,8 +202,9 @@ noscript{display:block;padding:20px;color:var(--error);background:var(--error-wa
     'WiFi password too long or invalid': 'Wi-Fi 密码过长或含有无效字符。',
     'WiFi password: 8..63 bytes or 64 hex': 'Wi-Fi 密码须为 8–63 字节，或 64 位十六进制密钥。',
     '64-byte WiFi password must be hex': '64 位 Wi-Fi 密钥只能使用十六进制字符。',
-    'MQTT host too long or invalid': 'MQTT 服务器地址过长或无效。',
+    'MQTT host too long or invalid': '请检查 MQTT 地址，每个主机名最多 63 个字符。',
     'MQTT host: use hostname or IPv4, not URL': 'MQTT 服务器请填写主机名或 IPv4 地址，不要包含协议或路径。',
+    'MQTT host: at most 4 addresses': 'MQTT 服务器最多填写 1 个主地址和 3 个备用地址。',
     'MQTT user too long or invalid': 'MQTT 用户名过长或无效。',
     'MQTT password too long or invalid': 'MQTT 密码过长或无效。',
     'MQTT port must be 1..65535': 'MQTT 端口须为 1–65535。',
@@ -213,7 +235,8 @@ noscript{display:block;padding:20px;color:var(--error);background:var(--error-wa
   }
   async function request(url, options = {}) {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 6500);
+    // The ESP32 also handles MQTT in this task: DNS alone can take 15 seconds.
+    const timer = setTimeout(() => controller.abort(), 22000);
     try {
       const response = await fetch(url, {...options, cache: 'no-store', signal: controller.signal});
       const text = await response.text();
@@ -230,6 +253,46 @@ noscript{display:block;padding:20px;color:var(--error);background:var(--error-wa
   form.addEventListener('input', event => {
     if (event.target.name && event.target.name !== 'network-choice') edited(event.target.name);
   });
+  const backups = $('mqtt-backups');
+  function numberBackups() {
+    Array.from(backups.children).forEach((row, index) => {
+      const id = 'mqtt-backup-' + (index + 1);
+      const label = '备用地址 ' + (index + 1);
+      row.querySelector('input').id = id;
+      row.querySelector('label').htmlFor = id;
+      row.querySelector('label').textContent = label;
+      row.querySelector('button').setAttribute('aria-label', '移除' + label);
+    });
+    $('mqtt-add').disabled = backups.childElementCount >= 3;
+  }
+  function addBackup(value) {
+    const row = $('mqtt-backup').content.firstElementChild.cloneNode(true);
+    const input = row.querySelector('input');
+    input.value = value;
+    input.addEventListener('input', () => edited('mqtt_host'));
+    row.querySelector('button').addEventListener('click', () => {
+      row.remove(); numberBackups(); edited('mqtt_host');
+      $('mqtt-add').focus();
+    });
+    backups.append(row);
+    numberBackups();
+    return input;
+  }
+  $('mqtt-add').addEventListener('click', () => {
+    edited('mqtt_host');
+    addBackup('').focus();
+  });
+  function brokerList(text) {
+    return text.split(/[,;\s]+/).filter(Boolean);
+  }
+  function showBrokers(text) {
+    const [primary, ...others] = brokerList(text);
+    $('mqtt-host').value = primary || '';
+    $('mqtt-host').disabled = false;
+    backups.replaceChildren();
+    $('mqtt-add').disabled = false;
+    others.forEach(addBackup);
+  }
   function showBrandCode() {
     const manual = $('brand-picker').value === 'custom';
     $('manual-brand-field').hidden = !manual;
@@ -357,7 +420,8 @@ noscript{display:block;padding:20px;color:var(--error);background:var(--error-wa
       }
       state.config = config;
       loadBrands(config);
-      for (const name of ['mqtt_host', 'mqtt_port', 'mqtt_user', 'topic_prefix', 'device_name']) {
+      showBrokers(config.mqtt_host || '');
+      for (const name of ['mqtt_port', 'mqtt_user', 'topic_prefix', 'device_name']) {
         if (!dirty.has(name)) form.elements.namedItem(name).value = config[name] == null ? '' : config[name];
       }
       savedHints();
@@ -403,6 +467,9 @@ noscript{display:block;padding:20px;color:var(--error);background:var(--error-wa
     const saved = state.submitted;
     if (!saved) return;
     if (saved.brand) state.config.brand = saved.brand;
+    if (saved.brokers) state.config.mqtt_host = saved.brokers;
+    if (dirty.has('mqtt_host') && dirty.get('mqtt_host') <= saved.revision)
+      showBrokers(state.config.mqtt_host || '');
     // Keep edits made while this request was in flight. Wi-Fi commits after its probe.
     for (const [name, version] of dirty) {
       if (version <= saved.revision && (wifiSaved || !name.startsWith('wifi_'))) dirty.delete(name);
@@ -415,6 +482,9 @@ noscript{display:block;padding:20px;color:var(--error);background:var(--error-wa
     $('connection-state').textContent = data.wifi_pending || data.result === 'testing'
       ? '正在测试 Wi-Fi 连接…'
       : (data.wifi_connected ? 'Wi-Fi 已连接' + (data.ip ? '，IP ' + data.ip : '') : 'Wi-Fi 未连接，本地控制可用');
+    $('mqtt-state').textContent = data.mqtt_endpoint
+      ? (data.mqtt_connected ? 'MQTT 已连接：' : 'MQTT 未连接，当前地址：') + data.mqtt_endpoint + ':' + data.mqtt_port
+      : 'MQTT 暂无连接地址';
     if (state.localError || !canComplete) return;
     // A transport error says nothing about delivery. Only this request's
     // status can resolve it; a previous saved result is not evidence.
@@ -454,6 +524,7 @@ noscript{display:block;padding:20px;color:var(--error);background:var(--error-wa
       if (epoch === state.epoch) renderStatus(data, canComplete);
     } catch (_) {
       $('connection-state').textContent = '暂时无法读取设备状态，正在重试…';
+      $('mqtt-state').textContent = '';
       if (state.saving && !state.localError) {
         notify('暂时无法确认连接或保存结果。请保持连接设置热点，页面会继续确认。', 'error');
       }
@@ -469,6 +540,18 @@ noscript{display:block;padding:20px;color:var(--error);background:var(--error-wa
     for (const name of ['wifi_ssid', 'wifi_pass', 'mqtt_host', 'mqtt_port', 'mqtt_user', 'mqtt_pass', 'topic_prefix', 'device_name', 'brand']) {
       if (!dirty.has(name) || (name === 'wifi_pass' && $('wifi-open').checked)) continue;
       let value = form.elements.namedItem(name).value;
+      if (name === 'mqtt_host') {
+        const primary = brokerList(value);
+        const extra = Array.from(backups.querySelectorAll('input'), input => input.value);
+        const addresses = primary.concat(brokerList(extra.join(',')));
+        if (!primary.length && addresses.length) {
+          state.localError = true;
+          notify('请先填写 MQTT 主地址，再添加备用地址。', 'error');
+          return;
+        }
+        value = addresses.join(',');
+        if (value === brokerList(state.config.mqtt_host || '').join(',')) continue;
+      }
       if (name === 'brand') {
         const choice = $('brand-picker').value;
         value = choice === 'custom' ? value.toUpperCase() : choice;
@@ -478,7 +561,8 @@ noscript{display:block;padding:20px;color:var(--error);background:var(--error-wa
     }
     // Only an explicit network/open-checkbox action may clear a saved Wi-Fi password.
     if (dirty.has('wifi_open') && $('wifi-open').checked) body.set('wifi_open', '1');
-    state.submitted = {revision, brand: body.get('brand'), ssid: body.get('wifi_ssid'), open: body.has('wifi_open'),
+    state.submitted = {revision, brand: body.get('brand'), brokers: body.get('mqtt_host'),
+      ssid: body.get('wifi_ssid'), open: body.has('wifi_open'),
       wifiPassword: !!body.get('wifi_pass'), mqttPassword: !!body.get('mqtt_pass')};
     state.requestId = Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 14);
     body.set('request_id', state.requestId);

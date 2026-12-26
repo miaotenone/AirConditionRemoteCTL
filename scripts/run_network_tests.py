@@ -85,14 +85,15 @@ def main():
                 "--heartbeat-rollover",
                 "--unprovisioned",
                 "--publication-retries",
+                "--mqtt-failover",
                 "--scan-coordination",
                 "--association-before-scan",
             ):
                 subprocess.run([str(executable), option], cwd=ROOT, check=True)
         if name == "network_portal":
-            for option in ("--boot-recovery", "--late-raw-r", "--commit-handoff"):
+            for option in ("--boot-recovery", "--late-raw-r", "--commit-handoff", "--mqtt-edit"):
                 subprocess.run([str(executable), option], cwd=ROOT, check=True)
-    print("All 4 network suites, 7 extra worker scenarios and 3 extra portal scenarios passed.")
+    print("All 4 network suites, 8 extra worker scenarios and 4 extra portal scenarios passed.")
     return 0
 
 

@@ -78,6 +78,12 @@ static void refresh_display() {
     info.rssi_dbm = displayed.rssi_dbm;
     info.mqtt_host = g_cfg.mqtt_host.c_str();
     info.mqtt_port = g_cfg.mqtt_port;
+    // Prefer the broker actually in use so failover is visible; the configured
+    // list stays visible until the worker has picked an address.
+    if (displayed.mqtt_endpoint[0]) {
+        info.mqtt_host = displayed.mqtt_endpoint;
+        info.mqtt_port = displayed.mqtt_endpoint_port;
+    }
     info.mqtt_last_error = displayed.mqtt_last_error;
     info.env_ok = g_env_ok;
     info.room_c = g_room_c;

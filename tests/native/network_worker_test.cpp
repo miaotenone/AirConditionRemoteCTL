@@ -166,6 +166,163 @@ int main(int argc, char** argv) {
         }
         return failures ? 1 : 0;
     }
+    if (argc > 1 && std::strcmp(argv[1], "--mqtt-failover") == 0) {
+        cfg.mqtt_host = "primary.example,secondary.example:1884";
+        cfg.mqtt_port = 1883;
+        net_begin(cfg);
+        net_set_command_handler(handler);
+        net_request_portal(true);
+        WiFi.mode(WIFI_AP_STA);
+        WiFi.status_value = WL_CONNECTED;
+        auto& mqtt = *PubSubClient::instance;
+        char hb[] = "ac/hb", cmd[] = "ac/cmd";
+        byte payload[] = "{\"temp\":23}";
+        mqtt.connect_ok = false;
+        mqtt.connect_error = MQTT_CONNECT_FAILED;
+        unsigned tick = 0;
+        test_worker_tick = [&]() {
+            ++tick;
+            if (tick == 1) {
+                expect("first dial uses the first configured broker",
+                       mqtt.connect_calls == 1 && mqtt.server == "primary.example" &&
+                           mqtt.port == 1883);
+                expect("one failed dial keeps trying the first broker",
+                       mqtt.server == "primary.example" &&
+                           net_snapshot().mqtt_endpoint_port == 1883);
+                test_now += 5000;
+            } else if (tick == 2) {
+                expect("a second consecutive failure rotates to the next broker",
+                       mqtt.connect_calls == 2 && mqtt.server == "secondary.example" &&
+                           mqtt.port == 1884);
+            } else if (tick == 3) {
+                expect("snapshot exposes the broker now being dialed",
+                       !std::strcmp(net_snapshot().mqtt_endpoint, "secondary.example") &&
+                           net_snapshot().mqtt_endpoint_port == 1884);
+                expect("the dead broker's error is not attributed to its replacement",
+                       net_snapshot().mqtt_last_error == 0);
+                expect("broker failover leaves the setup AP and station connection intact",
+                       net_snapshot().portal_persistent && net_snapshot().wifi_connected &&
+                           WiFi.getMode() == WIFI_AP_STA && !WiFi.disconnect_calls &&
+                           !WiFi.begin_calls);
+                mqtt.connect_ok = true;
+                test_now += 5000;
+            } else if (tick == 4) {
+                expect("the second broker carries the session",
+                       net_connected() && mqtt.connect_calls == 3 &&
+                           mqtt.server == "secondary.example");
+                mqtt.connected_value = false; // broker drops the TCP session
+                test_now += 5000;
+            } else if (tick == 5) {
+                expect("a recovered session stays on the working broker",
+                       net_connected() && mqtt.connect_calls == 4 &&
+                           mqtt.server == "secondary.example");
+                mqtt.callback(hb, payload, 0);
+                mqtt.callback(cmd, payload, sizeof(payload) - 1);
+                net_loop();
+                mqtt.callback(cmd, payload, sizeof(payload) - 1);
+                mqtt.connected_value = false;
+                mqtt.connect_ok = false;
+                test_now += 5000;
+            } else if (tick == 6) {
+                expect("one failure after a good session does not rotate",
+                       mqtt.connect_calls == 5 && mqtt.server == "secondary.example");
+                expect("same-broker retry preserves the recent heartbeat and command generation",
+                       net_service_alive() && net_command_current(delivered_generation));
+                test_now += 5000;
+            } else if (tick == 7) {
+                expect("repeated failure wraps the rotation back to the first broker",
+                       mqtt.connect_calls == 6 && mqtt.server == "primary.example" &&
+                           mqtt.port == 1883);
+                net_loop();
+                expect("failover revokes both queued and already delivered commands",
+                       handler_calls == 1 && !net_command_current(delivered_generation));
+                expect("switching brokers clears the old service heartbeat immediately",
+                       !net_service_alive() && !net_heartbeat_snapshot().seen);
+                mqtt.callback(hb, payload, 0); // Late callback before the new dial.
+                mqtt.connect_ok = true;
+                test_now += 5000;
+            } else if (tick == 8) {
+                expect("a recovered first broker is used again",
+                       net_connected() && mqtt.connect_calls == 7 &&
+                           mqtt.server == "primary.example");
+                expect("successful session reports the first broker as active",
+                       !std::strcmp(net_snapshot().mqtt_endpoint, "primary.example"));
+                expect("new broker waits for its own heartbeat", !net_service_alive());
+                mqtt.callback(hb, payload, 0);
+                mqtt.callback(cmd, payload, sizeof(payload) - 1);
+                net_loop();
+                expect("new broker accepts fresh heartbeat and commands",
+                       net_service_alive() && handler_calls == 2 &&
+                           net_command_current(delivered_generation));
+                mqtt.connected_value = false;
+                mqtt.connect_ok = false;
+                mqtt.connect_error = 5;
+                test_now += 5000;
+            } else if (tick == 9) {
+                expect("primary refusal recorded before WiFi interruption",
+                       net_snapshot().mqtt_last_error == 5);
+                mqtt.connect_error = MQTT_CONNECT_FAILED;
+                mqtt.on_connect = []() { WiFi.status_value = WL_DISCONNECTED; };
+                test_now += 5000;
+            } else if (tick == 10) {
+                const auto snapshot = net_snapshot();
+                expect("WiFi loss mid-dial neither rotates brokers nor replaces the refusal",
+                       !snapshot.wifi_connected && snapshot.portal_active &&
+                           mqtt.server == "primary.example" && snapshot.mqtt_last_error == 5);
+                WiFi.status_value = WL_CONNECTED;
+                mqtt.on_connect = []() {
+                    WiFi.emit(ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
+                    WiFi.emit(ARDUINO_EVENT_WIFI_STA_GOT_IP);
+                };
+                test_now += 5000;
+            } else if (tick == 11) {
+                expect("WiFi recovery before the dial returns still excludes that attempt",
+                       net_snapshot().wifi_connected && mqtt.server == "primary.example" &&
+                           net_snapshot().mqtt_last_error == 5);
+                mqtt.on_connect = nullptr;
+                test_now += 5000;
+            } else if (tick == 12) {
+                expect("the next genuine broker failure completes the failover",
+                       mqtt.server == "secondary.example" && !net_service_alive());
+                test_now += 5000;
+            } else if (tick == 13) {
+                mqtt.connect_ok = true;
+                test_now += 5000;
+            } else if (tick == 14) {
+                expect("secondary recovers with its own last error",
+                       net_connected() && mqtt.server == "secondary.example" &&
+                           net_snapshot().mqtt_last_error == MQTT_CONNECT_FAILED);
+                mqtt.callback(hb, payload, 0);
+                net_set_local_control(true);
+            } else if (tick == 15) {
+                expect("local takeover stays on the working broker with its heartbeat",
+                       net_connected() && mqtt.server == "secondary.example" &&
+                           net_service_alive());
+                net_set_local_control(false);
+            } else if (tick == 16) {
+                expect("remote handback keeps the same broker and heartbeat",
+                       net_connected() && mqtt.server == "secondary.example" &&
+                           net_service_alive());
+                mqtt.callback(cmd, payload, sizeof(payload) - 1);
+                net_loop();
+                mqtt.callback(cmd, payload, sizeof(payload) - 1);
+                net_request_reconnect();
+            } else {
+                net_loop();
+                expect("manual retry starts at the first broker with its own diagnostics",
+                       net_connected() && mqtt.server == "primary.example" &&
+                           net_snapshot().mqtt_last_error == 0 && !net_heartbeat_snapshot().seen);
+                expect("manual broker change also revokes old commands",
+                       handler_calls == 3 && !net_command_current(delivered_generation));
+                throw StopWorker{};
+            }
+        };
+        try {
+            test_worker(test_worker_arg);
+        } catch (const StopWorker&) {
+        }
+        return failures ? 1 : 0;
+    }
     if (argc > 1 && std::strcmp(argv[1], "--publication-retries") == 0) {
         net_begin(cfg);
         WiFi.status_value = WL_CONNECTED;

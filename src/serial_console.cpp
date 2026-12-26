@@ -6,6 +6,7 @@
 #include "wifi_scan.h"
 
 namespace {
+constexpr size_t kMaxLineLength = (sizeof("set host ") - 1) + (NET_MQTT_LIST_SIZE - 1);
 bool s_scanning = false;
 void factory_reset() {
     if (web_config_reset()) {
@@ -43,7 +44,7 @@ bool serial_console_poll(AppConfig& cfg) {
     for (unsigned read = 0; read < 96 && Serial.available(); ++read) {
         char c = char(Serial.read());
         if (c != '\r' && c != '\n') {
-            if (line.length() < 220)
+            if (line.length() < kMaxLineLength)
                 line += c;
             else
                 overflow = true;

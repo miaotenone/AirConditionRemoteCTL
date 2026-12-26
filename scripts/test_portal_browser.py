@@ -103,10 +103,14 @@ class PortalApi:
                 brand = self.posts[-1].get("brand", [""])[0]
                 if brand:
                     self.config["brand"] = brand.upper()
+                brokers = self.posts[-1].get("mqtt_host", [""])[0]
+                if brokers:
+                    self.config["mqtt_host"] = brokers
+                mqtt_only = brokers and not any(k.startswith("wifi_") for k in self.posts[-1])
                 self.status.update(
-                    result="testing",
-                    wifi_pending=True,
-                    message="Testing WiFi; old config kept",
+                    result="saved" if mqtt_only else "testing",
+                    wifi_pending=not mqtt_only,
+                    message="Settings saved" if mqtt_only else "Testing WiFi; old config kept",
                     request_id=self.posts[-1].get("request_id", [""])[0],
                 )
             if self.save_abort:
@@ -206,6 +210,12 @@ class PortalBrowserTests(unittest.TestCase):
         expect(self.page.locator("#save-message")).to_contain_text("正在")
         self.assertEqual(len(self.api.posts), 1)
 
+    def save_mqtt(self):
+        self.page.locator("#save-button").click()
+        expect(self.page.locator("#save-message")).to_contain_text("设置已保存")
+        expect(self.page.locator("#save-button")).to_be_enabled()
+        expect(self.page.locator("#connection-state")).not_to_contain_text("正在测试")
+
     def test_mobile_async_scan_selects_network_and_shows_signal_and_saved_hint(self):
         # Break caught: never polling an async scan, or failing to connect a row to the payload.
         self.api.scan_states = ["scanning", "busy", "ready"]
@@ -235,13 +245,96 @@ class PortalBrowserTests(unittest.TestCase):
         expect(self.page.get_by_label("Wi-Fi 密码", exact=True)).to_have_value("")
         expect(self.page.get_by_label("MQTT 密码", exact=True)).to_have_value("")
         self.page.get_by_label("MQTT 服务器", exact=True).fill("192.168.1.88")
-        self.save()
+        self.save_mqtt()
         post = self.api.posts[0]
         self.assertEqual(post["mqtt_host"], ["192.168.1.88"])
         self.assertEqual(post.get("wifi_ssid", [""]), [""])
         self.assertEqual(post.get("wifi_pass", [""]), [""])
         self.assertEqual(post.get("mqtt_pass", [""]), [""])
         self.assertNotIn("wifi_open", post)
+
+    def test_hotspot_edits_backups_without_resubmitting_wifi_or_passwords(self):
+        self.api.config["mqtt_host"] = "192.168.1.27; old.example:1884 third.example"
+        self.api.status.update(
+            wifi_connected=True, mqtt_connected=True, mqtt_endpoint="old.example", mqtt_port=1884
+        )
+        self.open()
+        self.page.locator("summary").click()
+        expect(self.page.get_by_label("MQTT 服务器", exact=True)).to_have_value("192.168.1.27")
+        first = self.page.get_by_label("备用地址 1", exact=True)
+        expect(first).to_have_value("old.example:1884")
+        status = self.page.locator("#mqtt-state")
+        expect(status).to_contain_text("已连接")
+        expect(status).to_contain_text("old.example:1884")
+        first.fill("  backup.example:1885  ")
+        add = self.page.get_by_role("button", name="添加备用地址")
+        add.click()
+        self.page.get_by_label("备用地址 3", exact=True).fill("fourth.example")
+        expect(add).to_be_disabled()
+        self.page.get_by_role("button", name="移除备用地址 2").click()
+        expect(add).to_be_enabled()
+        expect(self.page.get_by_label("备用地址 2", exact=True)).to_have_value("fourth.example")
+        self.assertTrue(self.page.evaluate("document.documentElement.scrollWidth <= innerWidth"))
+        self.save_mqtt()
+        self.assertEqual(set(self.api.posts[0]), {"mqtt_host", "request_id"})
+        self.assertEqual(
+            self.api.posts[0]["mqtt_host"], ["192.168.1.27,backup.example:1885,fourth.example"]
+        )
+        first.fill("draft.example")
+        self.api.status.update(mqtt_connected=False, mqtt_endpoint="192.168.1.27", mqtt_port=1883)
+        expect(status).to_contain_text("未连接")
+        expect(first).to_have_value("draft.example")
+        self.page.reload(wait_until="networkidle")
+        self.page.locator("details").evaluate("details => details.open = true")
+        expect(first).to_have_value("backup.example:1885")
+        self.page.get_by_role("button", name="移除备用地址 1").click()
+        self.page.get_by_role("button", name="移除备用地址 1").click()
+        self.save_mqtt()
+        self.assertEqual(self.api.posts[1]["mqtt_host"], ["192.168.1.27"])
+
+    def test_first_boot_hotspot_allows_mqtt_edits_before_wifi_setup(self):
+        self.api.config.update(wifi_ssid="", wifi_password_saved=False, mqtt_host="")
+        self.api.status.update(portal_persistent=False, seconds=175)
+        self.open()
+        self.page.locator("summary").click()
+        self.page.get_by_label("MQTT 服务器", exact=True).fill("192.168.1.27")
+        add = self.page.get_by_role("button", name="添加备用地址")
+        expect(add).to_be_visible()
+        add.click()
+        self.page.get_by_label("备用地址 1", exact=True).fill("spare.lan:1884")
+        self.save_mqtt()
+        self.assertEqual(set(self.api.posts[0]), {"request_id", "mqtt_host"})
+        self.assertEqual(self.api.posts[0]["mqtt_host"], ["192.168.1.27,spare.lan:1884"])
+
+    def test_new_backup_row_survives_an_earlier_mqtt_save(self):
+        self.open()
+        self.page.locator("summary").click()
+        self.page.locator("#mqtt-host").fill("primary.lan")
+        pending = []
+        self.page.route("**/save", lambda route: pending.append(route), times=1)
+        with self.page.expect_request("**/save"):
+            self.page.locator("#save-button").click()
+        self.page.locator("#mqtt-add").click()
+        self.api.route(pending[0])
+        expect(self.page.locator("#save-message")).to_contain_text("设置已保存")
+        backup = self.page.get_by_label("备用地址 1", exact=True)
+        expect(backup).to_be_focused()
+        backup.fill("spare.lan")
+        self.save_mqtt()
+        self.assertEqual(self.api.posts[-1]["mqtt_host"], ["primary.lan,spare.lan"])
+
+    def test_mqtt_dns_timeout_does_not_lock_the_hotspot_form(self):
+        # A failed DNS lookup can hold the ESP32 network task for 15 seconds.
+        self.page.clock.install()
+        pending = []
+        self.page.route("**/api/config", lambda route: pending.append(route))
+        with self.page.expect_request("**/api/config"):
+            self.page.goto(ORIGIN, wait_until="load")
+        self.page.clock.fast_forward(15000)
+        self.api.route(pending[0])
+        expect(self.page.locator("#save-button")).to_be_enabled()
+        self.page.locator("summary").click()
+        expect(self.page.locator("#mqtt-host")).to_have_value("192.168.1.10")
 
     def test_brand_picker_restores_exact_codes_and_posts_only_the_edit(self):
         self.api.config["brand"] = "00"
@@ -545,11 +638,16 @@ class PortalBrowserTests(unittest.TestCase):
 
     def test_actual_page_mobile_and_desktop_screenshots(self):
         self.api.networks[-1] = {"ssid": "卧室路由器", "rssi": -73, "secure": True}
+        self.api.config["mqtt_host"] = "192.168.1.27,broker.lan:1884"
+        self.api.status.update(
+            wifi_connected=True, mqtt_connected=True, mqtt_endpoint="broker.lan", mqtt_port=1884
+        )
         self.ready()
         self.assertLessEqual(self.page.evaluate("document.documentElement.scrollWidth"), 360)
         self.page.screenshot(path=str(ARTIFACTS / "portal-mobile.png"), full_page=True)
-        self.page.set_viewport_size({"width": 1280, "height": 1000})
         self.page.get_by_text("高级设置", exact=False).click()
+        self.page.locator(".advanced").screenshot(path=str(ARTIFACTS / "portal-mqtt-mobile.png"))
+        self.page.set_viewport_size({"width": 1280, "height": 1000})
         self.page.screenshot(path=str(ARTIFACTS / "portal-desktop.png"), full_page=True)
 
 

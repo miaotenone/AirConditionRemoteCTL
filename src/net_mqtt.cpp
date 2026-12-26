@@ -45,11 +45,15 @@ ConfigAction s_configAction = ConfigAction::none; // Worker applies transport ch
 int64_t s_lastHeartbeatUs = -1; // Monotonic time since boot; -1 until a heartbeat is received.
 bool s_portalRequested = false, s_portalOpen = false;
 bool s_reconnect = false, s_factoryReset = false, s_resetSession = false;
+bool s_stationLost = false;       // Set by the WiFi event task; cleared before each MQTT dial.
 uint32_t s_sessionGeneration = 1; // worker-only; attached to the MQTT session
 bool s_ntpStarted = false;
 bool s_onlinePending = false;      // worker-only, retried until the broker accepts it
 int s_mqttLastError = 0;           // worker-only, preserved across successful reconnects
 bool s_sessionEstablished = false; // cleared before intentional teardown
+MqttEndpointList s_endpoints;      // worker-only; parsed from the configured host field
+uint8_t s_endpointIndex = 0;       // broker currently selected for dialing
+uint8_t s_endpointFailures = 0;    // consecutive failed dials on that broker
 
 bool heartbeat_alive_locked() {
     return s_lastHeartbeatUs >= 0 &&
@@ -65,6 +69,43 @@ void build_topics() {
     s_topicEvent = s_cfg.topic_prefix + "/event";
 }
 
+void mqtt_restart_at(uint8_t index) {
+    {
+        Lock lock;
+        // A manual retry also clears the heartbeat on the same address. Only a
+        // broker change revokes old commands and clears that broker's error.
+        s_lastHeartbeatUs = -1;
+        if (index != s_endpointIndex) {
+            s_mailbox.invalidate_commands();
+            s_mqttLastError = 0;
+        }
+    }
+    s_endpointIndex = index;
+    s_endpointFailures = 0;
+    if (s_endpoints.count) {
+        const MqttEndpoint& endpoint = s_endpoints.items[s_endpointIndex];
+        s_mqtt.setServer(endpoint.host, endpoint.port);
+    }
+}
+
+void mqtt_refresh_endpoints() {
+    // The committed field is already validated; a malformed value must leave the
+    // worker offline rather than dial an unparsed address.
+    MqttEndpointList parsed;
+    char error[48];
+    if (!mqtt_endpoints_parse(s_cfg.mqtt_host.c_str(), s_cfg.mqtt_port, parsed, error))
+        parsed.count = 0;
+    s_endpoints = parsed;
+    mqtt_restart_at(0);
+}
+
+void observe_station_loss(arduino_event_id_t event, arduino_event_info_t) {
+    if (event == ARDUINO_EVENT_WIFI_STA_DISCONNECTED || event == ARDUINO_EVENT_WIFI_STA_STOP) {
+        Lock lock;
+        s_stationLost = true;
+    }
+}
+
 void mqtt_callback(char* topic, byte* payload, unsigned length) {
     Lock lock;
     if (s_sessionGeneration != s_mailbox.generation()) return;
@@ -76,8 +117,10 @@ void mqtt_callback(char* topic, byte* payload, unsigned length) {
 }
 
 bool mqtt_connect() {
+    if (!s_endpoints.count) return false; // offline mode: no broker configured
     {
         Lock lock;
+        s_stationLost = false;
         s_sessionGeneration = s_mailbox.generation();
     }
     // Retry only dials a closed session. PubSubClient 2.8 can leave state()
@@ -94,12 +137,27 @@ bool mqtt_connect() {
     int rc = s_mqtt.state();
     s_sessionEstablished = ok;
     if (ok) {
+        s_endpointFailures = 0;
         s_mqtt.subscribe(s_topicCmd.c_str());
         s_mqtt.subscribe(s_topicHb.c_str());
         s_onlinePending = true;
     } else {
+        // WiFi may already have rejoined by the time the blocking dial returns.
+        // An interrupted attempt changes neither the broker error nor its retry count.
+        if (WiFi.status() != WL_CONNECTED) return false;
+        {
+            Lock lock;
+            if (s_stationLost) return false;
+        }
         if (rc == MQTT_DISCONNECTED) rc = MQTT_CONNECT_FAILED;
         s_mqttLastError = rc;
+        if (s_endpoints.count > 1 && ++s_endpointFailures >= MQTT_FAILOVER_AFTER_FAILURES) {
+            // Move to the next address only after the current one keeps failing;
+            // a working session never rotates, so a recovered broker stays in use.
+            mqtt_restart_at(uint8_t((s_endpointIndex + 1) % s_endpoints.count));
+            const MqttEndpoint& endpoint = s_endpoints.items[s_endpointIndex];
+            Serial.printf("[mqtt] failover to %s:%u\n", endpoint.host, unsigned(endpoint.port));
+        }
     }
     Serial.printf("[mqtt] %s rc=%d\n", ok ? "connected" : "connection failed", rc);
     return ok;
@@ -231,6 +289,14 @@ void publish_snapshot(NetworkSnapshot& snapshot, bool mqtt, const char* worker_n
     update_station_snapshot(snapshot, wifi, now, last_ap_read, before_dial);
     snapshot.mqtt_connected = wifi && mqtt;
     snapshot.mqtt_last_error = s_mqttLastError;
+    if (s_endpoints.count) {
+        const MqttEndpoint& endpoint = s_endpoints.items[s_endpointIndex];
+        snprintf(snapshot.mqtt_endpoint, sizeof(snapshot.mqtt_endpoint), "%s", endpoint.host);
+        snapshot.mqtt_endpoint_port = endpoint.port;
+    } else {
+        snapshot.mqtt_endpoint[0] = '\0';
+        snapshot.mqtt_endpoint_port = 0;
+    }
     snapshot.portal_active = web_config_active();
     snapshot.portal_persistent = web_config_persistent();
     snapshot.portal_seconds = web_config_seconds();
@@ -245,10 +311,11 @@ void publish_snapshot(NetworkSnapshot& snapshot, bool mqtt, const char* worker_n
 }
 
 void worker(void*) {
+    WiFi.onEvent(observe_station_loss);
     WiFi.persistent(false);
     WiFi.setAutoReconnect(true);
     WiFi.setHostname(s_cfg.device_name.c_str());
-    s_mqtt.setServer(s_cfg.mqtt_host.c_str(), s_cfg.mqtt_port);
+    mqtt_refresh_endpoints();
     s_mqtt.setBufferSize(512);
     s_mqtt.setSocketTimeout(2);
     s_mqtt.setCallback(mqtt_callback);
@@ -307,8 +374,7 @@ void worker(void*) {
             mqtt_disconnect();
             was_connected = false;
             retry.reset();
-            Lock lock;
-            if (reconnect) s_lastHeartbeatUs = -1;
+            if (reconnect) mqtt_restart_at(0); // Ownership changes keep the working broker.
         }
         serial_console_poll(s_cfg);
         web_config_loop();
@@ -321,7 +387,7 @@ void worker(void*) {
                 ota_started = false;
 #endif
                 build_topics();
-                s_mqtt.setServer(s_cfg.mqtt_host.c_str(), s_cfg.mqtt_port);
+                mqtt_refresh_endpoints();
                 WiFi.setHostname(s_cfg.device_name.c_str());
             }
             s_configAction = ConfigAction::none;
@@ -358,7 +424,10 @@ void worker(void*) {
             }
             if (action.mqtt && !web_config_wifi_pending()) {
                 publish_snapshot(snapshot, false, worker_notice, last_ap_read, true);
-                mqtt_connect();
+                // DNS can block longer than the retry interval. Give the shared
+                // worker time to serve portal requests before another attempt.
+                const bool connected = mqtt_connect();
+                if (portal && !connected) retry.last_mqtt = millis();
             }
             s_mqtt.loop();
         } else if (s_mqtt.connected()) {

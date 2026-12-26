@@ -20,7 +20,9 @@ struct NetworkSnapshot {
     char notice[48] = "";
     char connected_ssid[33] = ""; // Active STA association; empty if unknown.
     int32_t rssi_dbm = 0;         // Signal from that association; 0 if unknown.
-    int mqtt_last_error = 0;      // Last connect or session failure for this broker; 0 if none.
+    char mqtt_endpoint[sizeof(MqttEndpoint::host)] = ""; // Currently selected broker, if any.
+    uint16_t mqtt_endpoint_port = 0;
+    int mqtt_last_error = 0; // Last connect or session failure for this broker; 0 if none.
 };
 NetworkSnapshot net_snapshot();
 void net_set_local_control(bool local);

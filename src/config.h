@@ -51,6 +51,11 @@
 #define NET_REDIAL_EVERY_MS 15000UL
 #define NET_REBOOT_AFTER_MS 600000UL // 10 minutes
 
+// ---- MQTT broker failover ----
+// One failed dial can be a transient TCP error, so rotate only after this many
+// consecutive failures (the retry policy dials every 5 s).
+#define MQTT_FAILOVER_AFTER_FAILURES 2
+
 // ---- NTP ----
 // ac/event carries a wall-clock `ts` that the service checks for freshness, so
 // the clock must be real. CST (UTC+8) with two nearby pools.

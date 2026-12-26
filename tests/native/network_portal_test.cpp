@@ -137,6 +137,85 @@ static StaticJsonDocument<8192> api(FakeWebServer& server, const char* path,
     return doc;
 }
 
+static void portal_mqtt_tests(AppConfig& cfg) {
+    auto& mqtt = *PubSubClient::instance;
+    const std::string first = std::string(63, 'a');
+    const std::string brokers = first + ":65535," + std::string(63, 'b') + ":11883," +
+                                std::string(63, 'c') + ":21883," + std::string(63, 'd') + ":31883";
+    WiFi.status_value = WL_CONNECTED;
+    net_begin(cfg);
+    net_request_portal(true);
+    unsigned tick = 0;
+    test_worker_tick = [&]() {
+        auto& server = *WiFiManager::instance->server;
+        expect("MQTT edits keep the setup AP and existing WiFi association",
+               web_config_persistent() && WiFi.getMode() == WIFI_AP_STA &&
+                   WiFi.status() == WL_CONNECTED && !WiFi.begin_calls && !WiFi.disconnect_calls);
+        ++tick;
+        if (tick == 1) {
+            expect("existing broker is online when the portal opens", net_connected());
+            server.request("/save", {{"mqtt_host", brokers}, {"request_id", "replace"}});
+            AppConfig saved;
+            expect("four full-length addresses and ports survive a storage reload with credentials",
+                   server.response_code == 200 && config_store_load(saved) &&
+                       saved.mqtt_host == brokers.c_str() && saved.wifi_ssid == "known-good" &&
+                       saved.wifi_pass == "private-wifi-password" &&
+                       saved.mqtt_pass == "private-mqtt-password");
+            auto fields = api(server, "/api/config");
+            expect("reopening the form returns the complete broker list and other fields",
+                   fields["mqtt_host"] == brokers.c_str() && fields["brand_groups"].size() == 12 &&
+                       fields["device_name"] == "ac-gateway");
+            mqtt.connect_ok = false;
+            mqtt.on_connect = []() { test_now += 15000; }; // ESP32 DNS timeout
+        } else if (tick == 2) {
+            mqtt.on_connect = nullptr;
+            auto status = api(server, "/api/status");
+            expect("saved is distinct from connected when the new primary is down",
+                   status["request_id"] == "replace" && status["result"] == "saved" &&
+                       status["mqtt_connected"].is<bool>() &&
+                       !status["mqtt_connected"].as<bool>() &&
+                       status["mqtt_endpoint"] == first.c_str() && status["mqtt_port"] == 65535 &&
+                       mqtt.server == first && mqtt.port == 65535);
+        } else if (tick == 3) {
+            expect("a slow DNS failure leaves time to serve hotspot requests before redial",
+                   mqtt.connect_calls == 2);
+            server.request("/save", {{"mqtt_host", "a,b:0"}});
+            AppConfig saved;
+            expect("bad backup port leaves the last valid list intact",
+                   server.response_code == 400 && config_store_load(saved) &&
+                       saved.mqtt_host == brokers.c_str());
+            test_now += 5000;
+        } else if (tick == 4) {
+            auto status = api(server, "/api/status");
+            expect("next retry selects the backup and reports its specific port",
+                   mqtt.connect_calls == 3 &&
+                       status["mqtt_endpoint"] == std::string(63, 'b').c_str() &&
+                       status["mqtt_port"] == 11883);
+            server.request("/save", {{"mqtt_host", "192.168.1.27:1884,reserve"}});
+            expect("another MQTT-only save is accepted during retries",
+                   server.response_code == 200);
+            mqtt.connect_ok = true;
+        } else {
+            auto status = api(server, "/api/status");
+            expect("a corrected address goes live without closing the portal or restarting",
+                   status["mqtt_connected"].as<bool>() &&
+                       status["mqtt_endpoint"] == "192.168.1.27" && status["mqtt_port"] == 1884 &&
+                       mqtt.server == "192.168.1.27" && mqtt.port == 1884 && net_connected());
+            Serial.input = "set host " + brokers + "\n";
+            while (Serial.available())
+                serial_console_poll(cfg);
+            AppConfig saved;
+            expect("serial provisioning accepts the same maximum list as the hotspot",
+                   config_store_load(saved) && saved.mqtt_host == brokers.c_str());
+            throw StopWorker{};
+        }
+    };
+    try {
+        test_worker(test_worker_arg);
+    } catch (const StopWorker&) {
+    }
+}
+
 static void portal_scan_tests(FakeWebServer& server, AppConfig& cfg) {
     const unsigned scans = WiFi.scan_calls;
     WiFi.scan_start_result = WIFI_SCAN_RUNNING;
@@ -224,6 +303,10 @@ int main(int argc, char** argv) {
     cfg.wifi_pass = "private-wifi-password";
     cfg.mqtt_host = "old-broker";
     cfg.mqtt_pass = "private-mqtt-password";
+    if (argc > 1 && std::strcmp(argv[1], "--mqtt-edit") == 0) {
+        portal_mqtt_tests(cfg);
+        return failures ? 1 : 0;
+    }
     if (argc > 1 && std::strcmp(argv[1], "--commit-handoff") == 0) {
         commit_handoff_tests(cfg);
         return failures ? 1 : 0;
@@ -472,6 +555,11 @@ int main(int argc, char** argv) {
     expect("manual portal reports no countdown", web_config_persistent() && !web_config_seconds());
     web_config_close();
     web_config_open(false);
+    auto& automatic = *WiFiManager::instance->server;
+    automatic.request("/save", {{"mqtt_host", "primary,backup:1884"}});
+    expect("the automatic hotspot accepts an MQTT list without a WiFi test or lifetime change",
+           automatic.response_code == 200 && cfg.mqtt_host == "primary,backup:1884" &&
+               web_config_active() && !web_config_persistent() && !web_config_wifi_pending());
     test_now += 180000;
     web_config_loop();
     expect("automatic AP still expires after idle timeout", !web_config_active());

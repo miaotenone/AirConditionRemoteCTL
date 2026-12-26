@@ -101,6 +101,53 @@ int main() {
     patch.brand = "0x20";
     expect("valid fields are applied", network_settings_patch(current, patch, staged, error) &&
                                            staged.mqtt_port == 8883 && staged.brand == 0x20);
+
+    // One field carries one or more broker addresses. Commas, semicolons and
+    // whitespace separate entries; each entry may override the default port.
+    MqttEndpointList endpoints;
+    expect("legacy single host still parses",
+           mqtt_endpoints_parse("broker", 1883, endpoints, error) && endpoints.count == 1 &&
+               !std::strcmp(endpoints.items[0].host, "broker") && endpoints.items[0].port == 1883);
+    expect(
+        "list trims blanks and honours a per-entry port",
+        mqtt_endpoints_parse(" 192.168.1.27 , backup.example.com:1884 ", 1883, endpoints, error) &&
+            endpoints.count == 2 && !std::strcmp(endpoints.items[0].host, "192.168.1.27") &&
+            endpoints.items[0].port == 1883 &&
+            !std::strcmp(endpoints.items[1].host, "backup.example.com") &&
+            endpoints.items[1].port == 1884);
+    expect("semicolon and whitespace also separate entries",
+           mqtt_endpoints_parse("a;b c", 1883, endpoints, error) && endpoints.count == 3 &&
+               !std::strcmp(endpoints.items[2].host, "c"));
+    expect("an empty field still means offline mode",
+           mqtt_endpoints_parse("", 1883, endpoints, error) && endpoints.count == 0);
+    expect("trailing separators do not create empty entries",
+           mqtt_endpoints_parse("broker,", 1883, endpoints, error) && endpoints.count == 1);
+    for (const char* invalid :
+         {"a,b,c,d,e", "a:0", "a:65536", "a:1x", "mqtt://a", "a:1:2", "a, b:c"}) {
+        expect("invalid broker lists are rejected with an explicit error",
+               !mqtt_endpoints_parse(invalid, 1883, endpoints, error) && error[0]);
+    }
+    patch = {};
+    patch.mqtt_host = "192.168.1.27,backup.example.com:1884";
+    expect("broker list passes configuration validation",
+           network_settings_patch(current, patch, staged, error) &&
+               !std::strcmp(staged.mqtt_host, "192.168.1.27,backup.example.com:1884"));
+    patch = {};
+    patch.mqtt_host = "a,b,c,d,e";
+    expect("too many broker addresses rejected before commit",
+           !network_settings_patch(current, patch, staged, error) && error[0]);
+    patch.mqtt_host = " , ; ";
+    expect("separators alone cannot silently disable the saved broker",
+           !network_settings_patch(current, patch, staged, error) && error[0] &&
+               !std::strcmp(staged.mqtt_host, "new-broker"));
+    patch.mqtt_host = "first\tsecond:1884";
+    expect("a pasted tab is normalized to a space in the saved broker list",
+           network_settings_patch(current, patch, staged, error) &&
+               !std::strcmp(staged.mqtt_host, "first second:1884"));
+    patch.mqtt_host = "first\nsecond";
+    expect("other control characters remain invalid in broker fields",
+           !network_settings_patch(current, patch, staged, error));
+
     std::printf("network_config: %d failure(s)\n", failures);
     return failures ? 1 : 0;
 }

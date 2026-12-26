@@ -18,13 +18,15 @@ class PubSubClient {
     int connect_error = -2;
     unsigned connect_calls = 0, loop_calls = 0;
     std::string server;
+    uint16_t port = 0;
     std::vector<Published> published;
     std::function<void(char*, byte*, unsigned)> callback;
     std::function<void()> on_connect;
     std::function<void()> on_loop;
     std::function<bool(const Published&)> allow_publish;
-    void setServer(const char* host, uint16_t) {
+    void setServer(const char* host, uint16_t value) {
         server = host;
+        port = value;
     }
     bool setBufferSize(unsigned) {
         return true;

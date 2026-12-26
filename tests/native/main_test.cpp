@@ -450,10 +450,14 @@ int main(int argc, char** argv) {
     std::strcpy(network.sta_ip, "192.0.2.29");
     network.rssi_dbm = -63;
     network.mqtt_last_error = -2;
+    std::strcpy(network.mqtt_endpoint, "backup.lan");
+    network.mqtt_endpoint_port = 1884;
     test_now_ms += 1001; // main refreshes the OLED snapshot once per second
     loop();
     require(shown.portal_active && shown.portal_persistent,
             "manual portal lifetime reaches display through main snapshot");
+    require(std::string(shown.mqtt_host) == "backup.lan" && shown.mqtt_port == 1884,
+            "hotspot diagnostics show the selected broker with its own port");
     require(std::string(shown.connected_ssid) == "candidate-network" &&
                 std::string(shown.saved_ssid) == "saved-network" && shown.rssi_dbm == -63 &&
                 std::string(shown.ip) == "192.0.2.29" && shown.mqtt_last_error == -2,

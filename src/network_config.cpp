@@ -44,7 +44,61 @@ bool host_character(char c) {
     return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' ||
            c == '-' || c == '_';
 }
+bool separator(char c) {
+    return c == ',' || c == ';' || c == ' ' || c == '\t';
+}
+bool entry_port(const char* begin, const char* end, uint16_t& port) {
+    if (begin == end) return false;
+    unsigned value = 0;
+    for (const char* c = begin; c < end; ++c) {
+        if (*c < '0' || *c > '9') return false;
+        const unsigned digit = unsigned(*c - '0');
+        if (value > (65535 - digit) / 10) return false;
+        value = value * 10 + digit;
+    }
+    if (!value) return false;
+    port = static_cast<uint16_t>(value);
+    return true;
+}
 } // namespace
+
+bool mqtt_endpoints_parse(const char* text, uint16_t default_port, MqttEndpointList& out,
+                          char (&error)[48]) {
+    out.count = 0;
+    error[0] = '\0';
+    if (!text) return true;
+    const char* cursor = text;
+    for (;;) {
+        while (*cursor && separator(*cursor))
+            ++cursor;
+        if (!*cursor) return true;
+        if (out.count == NET_MQTT_MAX_ENDPOINTS)
+            return fail(error, "MQTT host: at most 4 addresses");
+        const char* start = cursor;
+        while (*cursor && !separator(*cursor))
+            ++cursor;
+        const char* colon = nullptr;
+        for (const char* c = start; c < cursor; ++c) {
+            if (*c != ':') continue;
+            if (colon) return fail(error, "MQTT host: use hostname or IPv4, not URL");
+            colon = c;
+        }
+        const char* host_end = colon ? colon : cursor;
+        const size_t host_length = size_t(host_end - start);
+        if (!host_length) return fail(error, "MQTT host: use hostname or IPv4, not URL");
+        MqttEndpoint& entry = out.items[out.count];
+        if (host_length >= sizeof(entry.host)) return fail(error, "MQTT host too long or invalid");
+        for (const char* c = start; c < host_end; ++c) {
+            if (!host_character(*c)) return fail(error, "MQTT host: use hostname or IPv4, not URL");
+        }
+        memcpy(entry.host, start, host_length);
+        entry.host[host_length] = '\0';
+        entry.port = default_port;
+        if (colon && !entry_port(colon + 1, cursor, entry.port))
+            return fail(error, "MQTT port must be 1..65535");
+        ++out.count;
+    }
+}
 
 bool network_settings_patch(const NetworkSettings& current, const NetworkConfigPatch& patch,
                             NetworkSettings& staged, char (&error)[48]) {
@@ -53,12 +107,19 @@ bool network_settings_patch(const NetworkSettings& current, const NetworkConfigP
     NetworkSettings next = current;
     if (!apply(next.wifi_ssid, patch.wifi_ssid, error, "SSID must be 1..32 printable bytes") ||
         !apply(next.wifi_pass, patch.wifi_pass, error, "WiFi password too long or invalid") ||
-        !apply(next.mqtt_host, patch.mqtt_host, error, "MQTT host too long or invalid") ||
         !apply(next.mqtt_user, patch.mqtt_user, error, "MQTT user too long or invalid") ||
         !apply(next.mqtt_pass, patch.mqtt_pass, error, "MQTT password too long or invalid") ||
         !apply(next.topic_prefix, patch.topic_prefix, error, "Topic prefix too long or invalid") ||
         !apply(next.device_name, patch.device_name, error, "Device name too long or invalid"))
         return false;
+    if (patch.mqtt_host && *patch.mqtt_host) {
+        if (strlen(patch.mqtt_host) >= sizeof(next.mqtt_host))
+            return fail(error, "MQTT host too long or invalid");
+        strcpy(next.mqtt_host, patch.mqtt_host);
+        // Normalize pasted tabs before validating the full list below.
+        for (char* c = next.mqtt_host; *c; ++c)
+            if (*c == '\t') *c = ' ';
+    }
     unsigned value = 0;
     if (patch.mqtt_port && patch.mqtt_port[0]) {
         if (!number(patch.mqtt_port, 10, 65535, value) || !value) {
@@ -78,9 +139,10 @@ bool network_settings_patch(const NetworkSettings& current, const NetworkConfigP
 bool network_settings_valid(const NetworkSettings& value, char (&error)[48]) {
     error[0] = '\0';
     if (!value.mqtt_port) return fail(error, "MQTT port must be 1..65535");
-    for (const char* c = value.mqtt_host; *c; ++c) {
-        if (!host_character(*c)) return fail(error, "MQTT host: use hostname or IPv4, not URL");
-    }
+    MqttEndpointList endpoints;
+    if (!mqtt_endpoints_parse(value.mqtt_host, value.mqtt_port, endpoints, error)) return false;
+    if (value.mqtt_host[0] && !endpoints.count)
+        return fail(error, "MQTT host: use hostname or IPv4, not URL");
     if (!value.topic_prefix[0]) return fail(error, "Topic prefix required");
     for (const char* c = value.topic_prefix; *c; ++c) {
         if (*c == '#' || *c == '+' || static_cast<unsigned char>(*c) < 33 || *c == 127) {

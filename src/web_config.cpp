@@ -108,7 +108,8 @@ void send_json(const JsonDocument& doc) {
 
 void config_request() {
     if (!s_cfg) return;
-    // The copied SSID, host, user, topic, device name and brand fit in 320 bytes.
+    // Borrow the worker-owned host list until send_json returns. Only the
+    // shorter SSID, user, topic, device name and brand need string storage.
     StaticJsonDocument<JSON_OBJECT_SIZE(10) + JSON_ARRAY_SIZE(ir_brand_group_count) +
                        ir_brand_group_count * JSON_OBJECT_SIZE(3) + 320>
         doc;
@@ -116,7 +117,7 @@ void config_request() {
     snprintf(brand, sizeof(brand), "%02X", unsigned(s_cfg->brand));
     doc["wifi_ssid"] = s_cfg->wifi_ssid;
     doc["wifi_password_saved"] = !s_cfg->wifi_pass.isEmpty();
-    doc["mqtt_host"] = s_cfg->mqtt_host;
+    doc["mqtt_host"] = s_cfg->mqtt_host.c_str();
     doc["mqtt_port"] = s_cfg->mqtt_port;
     doc["mqtt_user"] = s_cfg->mqtt_user;
     doc["mqtt_password_saved"] = !s_cfg->mqtt_pass.isEmpty();
@@ -134,10 +135,14 @@ void config_request() {
 }
 
 void status_request() {
-    StaticJsonDocument<512> doc;
+    StaticJsonDocument<JSON_OBJECT_SIZE(11) + 192> doc;
     const bool connected = WiFi.status() == WL_CONNECTED;
+    const auto network = net_snapshot();
     doc["wifi_connected"] = connected;
     doc["wifi_pending"] = s_pendingWifi;
+    doc["mqtt_connected"] = connected && network.mqtt_connected;
+    doc["mqtt_endpoint"] = network.mqtt_endpoint;
+    doc["mqtt_port"] = network.mqtt_endpoint_port;
     doc["portal_persistent"] = web_config_persistent();
     doc["seconds"] = web_config_seconds();
     doc["ip"] = connected ? WiFi.localIP().toString() : String("");
